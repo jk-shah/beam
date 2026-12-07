@@ -190,10 +190,234 @@ def _all_subclasses(cls):
   return result
 
 
+_OptionCatalog = tuple[dict[str, _OptionMeta],
+                       dict[str, tuple[str, bool | None]]]
+
+# Upper bound for the cached option catalog (the real file is about 60 KB).
+_MAX_OPTION_CACHE_BYTES = 4 * 1024 * 1024
+_FLAG_RE = re.compile(r'^--[A-Za-z][A-Za-z0-9_-]*$')
+
+
 @functools.lru_cache(maxsize=1)
-def _option_catalog(
-) -> tuple[dict[str, _OptionMeta], dict[str, tuple[str, bool | None]]]:
-  """Returns `(by_dest, by_flag)` for every registered `PipelineOptions`.
+def _option_catalog() -> _OptionCatalog:
+  """Returns the option catalog used to validate `beam config set/get/unset`.
+
+  Introspecting `PipelineOptions` imports the whole SDK (about a second), which
+  would make `beam config set/get/unset` as slow as running a pipeline. The
+  fast `beam` launcher (`_apache_beam_cli.py`) runs these commands without
+  importing `apache_beam`, so the catalog is cached in
+  `~/.beam/cache/pipeline_options-<fingerprint>.json`, keyed by the installed
+  `pipeline_options.py` (see `_option_cache_path`). The cache is ignored and
+  rebuilt if it is unsafe or malformed, and skipped whenever
+  `apache_beam.options.pipeline_options` is already imported.
+
+  The cache only ever decides how a value is *stored* (and checks the profile
+  `beam sql` reads its runner from). Every flag that is passed to `beam run`
+  or `beam pipe` is built from `_live_option_catalog()` instead, so a stale or
+  modified cache can at worst store a value under the wrong built-in option
+  name, which is validated again (and refused if needed) before it is used.
+  """
+  if _sdk_options_loaded():
+    return _live_option_catalog()
+  path = _option_cache_path()
+  if path is None:
+    return _live_option_catalog()
+  catalog = _read_option_cache(path)
+  if catalog is None:
+    catalog = _live_option_catalog()
+    _write_option_cache(path, catalog)
+  return catalog
+
+
+@functools.lru_cache(maxsize=1)
+def _live_option_catalog() -> _OptionCatalog:
+  """Returns the catalog introspected from the installed SDK.
+
+  Never read from the on-disk cache; memoized for the life of the process.
+  """
+  return _introspect_pipeline_options()
+
+
+def _sdk_options_loaded() -> bool:
+  """True once `apache_beam.options.pipeline_options` has been imported."""
+  return 'apache_beam.options.pipeline_options' in sys.modules
+
+
+# Bump when the catalog format or `_introspect_pipeline_options` changes.
+_OPTION_CACHE_FORMAT = 1
+
+
+def _pipeline_options_file() -> str | None:
+  """Locates the `pipeline_options.py` that `import apache_beam` would load.
+
+  `find_spec` resolves a top-level package without running its `__init__`.
+  """
+  import importlib.util
+  try:
+    spec = importlib.util.find_spec('apache_beam')
+  except (ImportError, ValueError):
+    return None
+  locations = spec.submodule_search_locations if spec else None
+  for location in locations or []:
+    candidate = os.path.join(location, 'options', 'pipeline_options.py')
+    if os.path.isfile(candidate):
+      return candidate
+  return None
+
+
+def _option_cache_path() -> str | None:
+  """Returns the cache file for the installed SDK, or None to skip caching.
+
+  The name is a hash of the location, modification time and size of the
+  `pipeline_options.py` that would be imported, plus the Python version, so
+  editing a development checkout or reinstalling the SDK (even at the same
+  `2.XX.0.dev` version) starts a new cache.
+  """
+  source = _pipeline_options_file()
+  if source is None:
+    return None
+  try:
+    st = os.stat(source)
+  except OSError:
+    return None
+  import hashlib
+  key = '|'.join(
+      str(part) for part in (
+          _OPTION_CACHE_FORMAT, os.path.realpath(source), st.st_mtime_ns,
+          st.st_size, sys.version_info[0], sys.version_info[1]))
+  digest = hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
+  beam_home = os.path.expanduser(os.environ.get('BEAM_HOME', '~/.beam'))
+  return os.path.join(beam_home, 'cache', f'pipeline_options-{digest}.json')
+
+
+def _read_option_cache(path) -> _OptionCatalog | None:
+  """Returns the cached catalog, or None if it is missing, unsafe or invalid.
+
+  Applies the same ownership checks as `config.yaml`, then checks that every
+  entry is well formed and self-consistent (each flag an option serializes to
+  maps back to that same option). This catches corruption and truncated
+  writes. It is not a security boundary: anyone who can replace this file can
+  also edit `config.yaml`, and flags are never emitted from the cached catalog
+  (see `_option_catalog`).
+  """
+  if os.path.islink(path):
+    return None
+  flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(
+      os, 'O_BINARY', 0)
+  try:
+    fd = os.open(path, flags)
+  except OSError:
+    return None
+  try:
+    with os.fdopen(fd, 'rb') as f:
+      st = os.fstat(f.fileno())
+      if not stat.S_ISREG(st.st_mode):
+        return None
+      if os.name == 'posix' and (st.st_uid != os.geteuid() or
+                                 stat.S_IMODE(st.st_mode) & 0o022):
+        return None
+      raw = f.read(_MAX_OPTION_CACHE_BYTES + 1)
+    if len(raw) > _MAX_OPTION_CACHE_BYTES:
+      return None
+    import json
+    payload = json.loads(raw.decode('utf-8'))
+    by_dest = {k: _OptionMeta(**v) for k, v in payload['by_dest'].items()}
+    by_flag = {}
+    for name, entry in payload['by_flag'].items():
+      if not isinstance(entry, list) or len(entry) != 2:
+        return None
+      by_flag[name] = (entry[0], entry[1])
+    if not _catalog_is_consistent(by_dest, by_flag):
+      return None
+  except (OSError,
+          ValueError,
+          KeyError,
+          TypeError,
+          AttributeError,
+          IndexError,
+          RecursionError):
+    return None
+  return by_dest, by_flag
+
+
+def _catalog_is_consistent(by_dest, by_flag) -> bool:
+  for dest, meta in by_dest.items():
+    if not isinstance(dest, str) or not _VALID_KEY_RE.match(dest):
+      return False
+    if meta.dest != dest:
+      return False
+    if not all(isinstance(getattr(meta, name), bool)
+               for name in ('is_bool', 'is_comma_list', 'is_append_list')):
+      return False
+    if not (meta.primary_flag or meta.true_flag or meta.false_flag):
+      return False
+    for flag, polarity in ((meta.primary_flag, None), (meta.true_flag, True),
+                           (meta.false_flag, False)):
+      if flag is None:
+        continue
+      if not isinstance(flag, str) or not _FLAG_RE.match(flag):
+        return False
+      name = flag[2:]
+      if by_flag.get(name) != (dest, polarity):
+        return False
+  for name, (dest, polarity) in by_flag.items():
+    if not isinstance(name, str) or not isinstance(dest, str):
+      return False
+    if dest not in by_dest:
+      return False
+    if polarity is not None and not isinstance(polarity, bool):
+      return False
+  return True
+
+
+def _write_option_cache(path, catalog: _OptionCatalog) -> None:
+  """Atomically writes the catalog as a 0600 file; failures are ignored."""
+  import json
+  by_dest, by_flag = catalog
+  payload = {
+      'by_dest': {
+          k: v._asdict()
+          for k, v in by_dest.items()
+      },
+      'by_flag': {
+          k: list(v)
+          for k, v in by_flag.items()
+      },
+  }
+  cache_dir = os.path.dirname(path)
+  tmp_path = None
+  try:
+    if os.path.islink(cache_dir) or os.path.islink(path):
+      return
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix='.tmp_opts_', suffix='.part', dir=cache_dir)
+    try:
+      os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):
+      pass
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+      json.dump(payload, f)
+    os.replace(tmp_path, path)
+    tmp_path = None
+  except OSError:
+    pass
+  finally:
+    if tmp_path and os.path.exists(tmp_path):
+      try:
+        os.remove(tmp_path)
+      except OSError:
+        pass
+
+
+def _introspect_pipeline_options() -> _OptionCatalog:
+  """Builds `(by_dest, by_flag)` from the built-in `PipelineOptions`.
+
+  Only option classes defined in `apache_beam.options.pipeline_options` are
+  included, so the catalog does not depend on which other modules happen to
+  be imported (for example `apache_beam.runners.render` or
+  `apache_beam.yaml.options` define more options when loaded). That keeps the
+  cached catalog and live introspection identical.
 
   `by_flag` maps each flag name (without dashes) and each dest to
   `(dest, polarity)`, where polarity is True/False for `store_true` /
@@ -206,7 +430,8 @@ def _option_catalog(
 
   parser = argparse.ArgumentParser(add_help=False, conflict_handler='resolve')
   for sub in _all_subclasses(PipelineOptions):
-    sub._add_argparse_args(parser)
+    if sub.__module__ == PipelineOptions.__module__:
+      sub._add_argparse_args(parser)
 
   by_dest: dict[str, _OptionMeta] = {}
   by_flag: dict[str, tuple[str, bool | None]] = {}
@@ -537,7 +762,8 @@ def resolve_pipeline_args(
   if data is None:
     return list(cli_args)
   active = _select_profile(data, profile, must_exist=True)
-  entries = _validated_profile(data, active, path)
+  # These flags are passed to the pipeline, so build them from the live SDK.
+  entries = _validated_profile(data, active, path, _live_option_catalog())
   if not entries:
     return list(cli_args)
 
@@ -561,7 +787,8 @@ def configured_sql_runner(
 
   `beam sql` builds a JAR for `direct` or `dataflow` only, so other configured
   runners fall back to `direct` with a warning. The whole profile is validated
-  with the same rules as `beam run`.
+  with the same rules as `beam run`; since no flags are passed on, the cached
+  catalog is enough and `beam sql` does not import the SDK.
   """
   if explicit_runner:
     return explicit_runner
@@ -572,7 +799,7 @@ def configured_sql_runner(
   if data is None:
     return 'direct'
   active = _select_profile(data, profile, must_exist=True)
-  _validated_profile(data, active, path)
+  _validated_profile(data, active, path, _option_catalog())
   raw = _profile_options(data, active).get('runner')
   if raw is None:
     return 'direct'
@@ -665,14 +892,15 @@ def _ensure_profile_options(data: dict[str, Any],
   return options
 
 
-def _validated_profile(data, profile, path) -> list[tuple[str, list[str]]]:
+def _validated_profile(data, profile, path,
+                       catalog: _OptionCatalog) -> list[tuple[str, list[str]]]:
   """Validates every saved option and returns `[(dest, flags), ...]`."""
-  by_dest, _ = _option_catalog()
+  by_dest, _ = catalog
   entries = []
   for raw_key, value in _profile_options(data, profile).items():
     key = str(raw_key)
     try:
-      dest, polarity = _canonical_dest(key)
+      dest, polarity = _canonical_dest(key, catalog)
       if value is None:
         continue
       coerced = _coerce_value(dest, value, by_dest[dest], polarity)
@@ -860,7 +1088,7 @@ def _validate_key_syntax(raw_option: str) -> str:
   return stripped
 
 
-def _canonical_dest(raw_option) -> tuple[str, bool | None]:
+def _canonical_dest(raw_option, catalog=None) -> tuple[str, bool | None]:
   """Maps an option name or flag to `(dest, polarity)`, or raises.
 
   Only built-in `PipelineOptions` are accepted; names that hold secrets and
@@ -872,7 +1100,7 @@ def _canonical_dest(raw_option) -> tuple[str, bool | None]:
         f'refusing to store secret option {stripped!r} in plain-text config; '
         'use credentials providers or environment variables instead',
         _EXIT_USAGE)
-  by_dest, by_flag = _option_catalog()
+  by_dest, by_flag = catalog or _option_catalog()
   entry = by_flag.get(stripped)
   if entry is None:
     matches = difflib.get_close_matches(
@@ -980,7 +1208,7 @@ def _parse_key_value(raw_option, raw_value):
 
 def _overridden_dests(cli_args) -> set[str]:
   """Returns the dests that `cli_args` set explicitly (any spelling)."""
-  _, by_flag = _option_catalog()
+  _, by_flag = _live_option_catalog()
   overridden: set[str] = set()
   for token in cli_args:
     if not token.startswith('--') or token == '--':

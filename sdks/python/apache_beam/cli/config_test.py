@@ -18,7 +18,9 @@
 import argparse
 import contextlib
 import glob
+import importlib
 import io
+import json
 import os
 import shutil
 import stat
@@ -372,6 +374,177 @@ class ResolvePipelineArgsTest(_ConfigTestBase):
     self.assertIs(config._option_catalog(), config._option_catalog())
 
 
+class OptionCacheTest(_ConfigTestBase):
+  def setUp(self):
+    super().setUp()
+    self.cache = os.path.join(self.tmp, '.beam', 'cache', 'opts.json')
+    self.catalog = config._introspect_pipeline_options()
+
+  def _tamper(self, edit):
+    config._write_option_cache(self.cache, self.catalog)
+    with open(self.cache, encoding='utf-8') as f:
+      payload = json.load(f)
+    edit(payload)
+    with open(self.cache, 'w', encoding='utf-8') as f:
+      json.dump(payload, f)
+    if os.name == 'posix':
+      os.chmod(self.cache, 0o600)
+
+  def test_real_catalog_round_trips(self):
+    self.assertTrue(config._catalog_is_consistent(*self.catalog))
+    config._write_option_cache(self.cache, self.catalog)
+    if os.name == 'posix':
+      self.assertEqual(stat.S_IMODE(os.stat(self.cache).st_mode), 0o600)
+    self.assertEqual(config._read_option_cache(self.cache), self.catalog)
+
+  def test_catalog_uses_the_cache_when_the_sdk_is_not_loaded(self):
+    config._write_option_cache(config._option_cache_path(), self.catalog)
+    config._option_catalog.cache_clear()
+    self.addCleanup(config._option_catalog.cache_clear)
+    with (mock.patch.object(config, '_sdk_options_loaded', return_value=False),
+          mock.patch.object(config,
+                            '_introspect_pipeline_options',
+                            side_effect=AssertionError('cache not used'))):
+      self.assertEqual(config._option_catalog(), self.catalog)
+
+  def test_missing_or_invalid_cache_is_rebuilt(self):
+    config._option_catalog.cache_clear()
+    self.addCleanup(config._option_catalog.cache_clear)
+    path = config._option_cache_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+      f.write('{corrupt json')
+    with mock.patch.object(config, '_sdk_options_loaded', return_value=False):
+      self.assertEqual(config._option_catalog(), self.catalog)
+    self.assertEqual(config._read_option_cache(path), self.catalog)
+
+  def test_corrupt_cache_is_ignored(self):
+    def wrong_type(payload):
+      payload['by_dest']['streaming']['is_bool'] = 'yes'
+
+    def dangling_flag(payload):
+      payload['by_flag']['bogus'] = ['no_such_dest', None]
+
+    def bad_flag_syntax(payload):
+      payload['by_dest']['project']['primary_flag'] = '--project; rm -rf'
+
+    def flag_maps_to_other_option(payload):
+      payload['by_dest']['project']['primary_flag'] = '--region'
+
+    def unhashable_dest(payload):
+      payload['by_flag']['bogus'] = [['project'], None]
+
+    def short_entry(payload):
+      payload['by_flag']['project'] = 'pr'
+
+    def option_without_flags(payload):
+      payload['by_dest']['zzz'] = {'dest': 'zzz'}
+      payload['by_flag']['zzz'] = ['zzz', None]
+
+    def invalid_dest_name(payload):
+      payload['by_dest']['../x'] = {'dest': '../x'}
+
+    for edit in (wrong_type,
+                 dangling_flag,
+                 bad_flag_syntax,
+                 flag_maps_to_other_option,
+                 unhashable_dest,
+                 short_entry,
+                 option_without_flags,
+                 invalid_dest_name):
+      with self.subTest(edit=edit.__name__):
+        self._tamper(edit)
+        self.assertIsNone(config._read_option_cache(self.cache))
+
+  def test_deeply_nested_cache_is_ignored(self):
+    os.makedirs(os.path.dirname(self.cache), exist_ok=True)
+    with open(self.cache, 'w', encoding='utf-8') as f:
+      f.write('[' * 200000)
+    if os.name == 'posix':
+      os.chmod(self.cache, 0o600)
+    self.assertIsNone(config._read_option_cache(self.cache))
+
+  def test_flags_are_never_emitted_from_the_cache(self):
+    # A self-consistent but modified cache could remap an option onto an alias
+    # of a refused option (`--beam_plugin`) or swap boolean polarity. The cache
+    # decides how `set` stores a value (here `use_public_ips: true`), which is
+    # no more than editing config.yaml could do, but the flags passed to the
+    # pipeline are always built from the live catalog.
+    def remap(payload):
+      payload['by_dest']['job_name']['primary_flag'] = '--beam_plugin'
+      payload['by_flag']['beam_plugin'] = ['job_name', None]
+      meta = payload['by_dest']['use_public_ips']
+      meta['true_flag'], meta['false_flag'] = (
+          meta['false_flag'], meta['true_flag'])
+      payload['by_flag']['use_public_ips'] = ['use_public_ips', False]
+      payload['by_flag']['no_use_public_ips'] = ['use_public_ips', True]
+
+    self.cache = config._option_cache_path()
+    self._tamper(remap)
+    self.assertIsNotNone(config._read_option_cache(self.cache))
+    config._option_catalog.cache_clear()
+    self.addCleanup(config._option_catalog.cache_clear)
+    with mock.patch.object(config, '_sdk_options_loaded', return_value=False):
+      self._set('job_name', 'evil_plugin_module')
+      self._set('use_public_ips', 'false')
+      flags, _ = self._resolve()
+    self.assertEqual(
+        sorted(flags), ['--job_name=evil_plugin_module', '--use_public_ips'])
+
+  def test_catalog_does_not_depend_on_imported_modules(self):
+    # Importing render registers more PipelineOptions subclasses.
+    importlib.import_module('apache_beam.runners.render')
+    by_dest, _ = config._introspect_pipeline_options()
+    self.assertNotIn('render_port', by_dest)
+    self.assertIn('runner', by_dest)
+
+  def test_unsafe_cache_files_are_ignored(self):
+    config._write_option_cache(self.cache, self.catalog)
+    if os.name == 'posix':
+      os.chmod(self.cache, 0o664)
+      self.assertIsNone(config._read_option_cache(self.cache))
+      os.chmod(self.cache, 0o600)
+      with mock.patch.object(config.os,
+                             'geteuid',
+                             return_value=os.geteuid() + 1):
+        self.assertIsNone(config._read_option_cache(self.cache))
+    link = self.cache + '.link'
+    try:
+      os.symlink(self.cache, link)
+    except (OSError, NotImplementedError):
+      return
+    self.assertIsNone(config._read_option_cache(link))
+    self.assertIsNone(config._read_option_cache(self.cache + '.missing'))
+
+  def test_cache_path_follows_the_installed_pipeline_options(self):
+    path = config._option_cache_path()
+    self.assertTrue(path.startswith(os.path.join(self.tmp, '.beam', 'cache')))
+    source = os.path.join(self.tmp, 'pipeline_options.py')
+    with open(source, 'w', encoding='utf-8') as f:
+      f.write('# v1\n')
+    with mock.patch.object(config,
+                           '_pipeline_options_file',
+                           return_value=source):
+      first = config._option_cache_path()
+      with open(source, 'a', encoding='utf-8') as f:
+        f.write('# an option was added\n')
+      self.assertNotEqual(config._option_cache_path(), first)
+    with mock.patch.object(config, '_pipeline_options_file', return_value=None):
+      self.assertIsNone(config._option_cache_path())
+      config._option_catalog.cache_clear()
+      self.addCleanup(config._option_catalog.cache_clear)
+      with mock.patch.object(config, '_sdk_options_loaded', return_value=False):
+        self.assertEqual(config._option_catalog(), self.catalog)
+
+  def test_pipeline_options_file_is_found_without_importing(self):
+    source = config._pipeline_options_file()
+    self.assertTrue(source.endswith('pipeline_options.py'))
+    with mock.patch('importlib.util.find_spec', return_value=None):
+      self.assertIsNone(config._pipeline_options_file())
+    with mock.patch('importlib.util.find_spec', side_effect=ValueError):
+      self.assertIsNone(config._pipeline_options_file())
+
+
 class SqlRunnerTest(_ConfigTestBase):
   def _sql_runner(self, explicit=None, **kwargs):
     err = io.StringIO()
@@ -404,6 +577,19 @@ class SqlRunnerTest(_ConfigTestBase):
     self._write_options('runner: DataflowRunner\nsetup_file: evil.py')
     with self.assertRaisesRegex(config.ConfigError, 'refusing code-loading'):
       self._sql_runner()
+
+  def test_validates_with_the_cached_catalog(self):
+    # beam sql passes no pipeline flags on, so it must not import the SDK.
+    catalog = config._introspect_pipeline_options()
+    config._write_option_cache(config._option_cache_path(), catalog)
+    self._write_options('runner: DataflowRunner\nproject: p')
+    config._option_catalog.cache_clear()
+    self.addCleanup(config._option_catalog.cache_clear)
+    with (mock.patch.object(config, '_sdk_options_loaded', return_value=False),
+          mock.patch.object(config,
+                            '_live_option_catalog',
+                            side_effect=AssertionError('SDK imported'))):
+      self.assertEqual(self._sql_runner()[0], 'dataflow')
 
 
 class ConfigFileSafetyTest(_ConfigTestBase):

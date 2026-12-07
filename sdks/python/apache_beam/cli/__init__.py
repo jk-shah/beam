@@ -17,5 +17,7 @@
 
 """The `beam` command-line tool. Experimental: commands and flags may change.
 
-The `beam` console script runs `apache_beam.cli.main.main`.
+The `beam` console script is `_apache_beam_cli.main`, which runs
+`apache_beam.cli.main.main` and avoids importing the SDK for commands that do
+not build a pipeline.
 """

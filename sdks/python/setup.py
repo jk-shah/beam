@@ -423,6 +423,7 @@ if __name__ == '__main__':
       author=PACKAGE_AUTHOR,
       author_email=PACKAGE_EMAIL,
       packages=setuptools.find_packages(),
+      py_modules=['_apache_beam_cli'],
       package_data={
           'apache_beam': [
               '*/*.pyx',
@@ -439,8 +440,10 @@ if __name__ == '__main__':
       },
       ext_modules=extensions,
       entry_points={
-          # Experimental; see apache_beam/cli/main.py.
-          'console_scripts': ['beam = apache_beam.cli.main:main'],
+          # Experimental; see apache_beam/cli/main.py. _apache_beam_cli only
+          # avoids importing apache_beam for `beam --help`, `beam config` and
+          # `beam sql`; every other command runs apache_beam.cli.main.
+          'console_scripts': ['beam = _apache_beam_cli:main'],
       },
       install_requires=[
           'cryptography>=50.0.0',

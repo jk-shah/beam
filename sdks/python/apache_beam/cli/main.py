@@ -48,17 +48,6 @@ import os
 import sys
 import traceback
 
-import yaml
-
-import apache_beam as beam
-from apache_beam.cli import config
-from apache_beam.cli import pipe_spec
-from apache_beam.cli import sql
-from apache_beam.io.filesystem import BeamIOError
-from apache_beam.io.filesystems import FileSystems
-from apache_beam.options.pipeline_options import StandardOptions
-from apache_beam.runners.runner import PipelineState
-
 # Exit codes, also listed in `--help`. Usage errors use 2, the code argparse
 # itself exits with.
 EXIT_OK = 0
@@ -382,6 +371,7 @@ def _config_errors():
   `config` turns the errors it expects into ConfigError; OSError is a backstop
   so that an unexpected filesystem failure is never shown as a traceback.
   """
+  from . import config
   try:
     yield
   except config.ConfigError as e:
@@ -391,6 +381,7 @@ def _config_errors():
 
 
 def _config(args, extra_args):
+  from . import config
   if extra_args:
     raise _CliError(
         f'unrecognized arguments: {" ".join(extra_args)}', EXIT_USAGE)
@@ -399,12 +390,15 @@ def _config(args, extra_args):
 
 
 def _resolve_config_args(args, pipeline_args):
+  from . import config
   with _config_errors():
     return config.resolve_pipeline_args(
         pipeline_args, profile=args.profile, no_config=args.no_config)
 
 
 def _sql(args, sqlline_args):
+  from . import config
+  from . import sql
   if sqlline_args and sqlline_args[0] == '--':
     sqlline_args = sqlline_args[1:]
   if args.list_versions or args.list_ios or args.list_runners:
@@ -446,6 +440,7 @@ def _run(args, pipeline_args):
 
 def _pipe(args, pipeline_args, pipe_argv):
   """Runs `beam pipe`; `pipe_argv` is its command line, for --dry-run."""
+  from . import pipe_spec
   try:
     pipe = pipe_spec.build_pipe_spec(
         args.source,
@@ -459,6 +454,7 @@ def _pipe(args, pipeline_args, pipe_argv):
   # existing output and building the pipeline, so that it predicts whether
   # `beam run` on its output will work.
   resolved_args = _resolve_config_args(args, pipeline_args)
+  import yaml
   return _run_yaml(
       ['--yaml_pipeline=' + yaml.safe_dump(pipe.spec, sort_keys=False)] +
       resolved_args,
@@ -475,9 +471,20 @@ def _run_yaml(
     local_paths=(),
     dry_run_yaml=None,
     output_prefix=None):
-  # Beam YAML is imported here, not at the top of the module, because it needs
-  # the [yaml] extra; a missing extra is then reported with exit code 4 and a
-  # hint instead of a traceback.
+  # Beam and Beam YAML are imported here, not at the top of the module, so
+  # that `beam --help`, `beam config` and `beam sql` never import the SDK, and
+  # so that a missing package is reported with exit code 4 and a hint instead
+  # of a traceback.
+  try:
+    import apache_beam as beam
+    from apache_beam.options.pipeline_options import StandardOptions
+    from apache_beam.runners.runner import PipelineState
+  except ImportError as e:
+    _maybe_print_traceback(verbose)
+    raise _CliError(
+        f'the Apache Beam SDK could not be imported: {e}\n'
+        "  reinstall it, for example: pip install 'apache-beam[yaml]'",
+        EXIT_MISSING_PACKAGE) from None
   try:
     from apache_beam.yaml import main as yaml_main
   except ImportError as e:
@@ -590,6 +597,9 @@ def _refuse_existing_output(prefix, verbose):
 
 
 def _matching_files(prefix, verbose, error_exit_code):
+  from apache_beam.io.filesystem import BeamIOError
+  from apache_beam.io.filesystems import FileSystems
+
   # LocalFileSystem.match calls os.path.dirname(prefix), which is '' for a
   # bare filename in the current directory and causes _list('') to return no
   # files. Prepending './' (or '.\' on Windows) gives dirname '.' so files in
@@ -639,6 +649,7 @@ def _warn_if_local_paths(paths, options):
   path refers to each worker's own disk or container. The job can then
   succeed while reading nothing, or write where the user never looks.
   """
+  from apache_beam.options.pipeline_options import StandardOptions
   runner = options.view_as(StandardOptions).runner
   local = [
       path for path in paths
@@ -718,6 +729,7 @@ def _describe_runner(options, result):
   pipeline on Prism and falls back to the Python direct runner when Prism
   can't run it. The type of the result tells the two apart.
   """
+  from apache_beam.options.pipeline_options import StandardOptions
   runner = options.view_as(StandardOptions).runner
   if _runner_name(runner) != 'direct':
     return f'on {runner}'
