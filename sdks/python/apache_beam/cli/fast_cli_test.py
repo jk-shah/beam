@@ -131,19 +131,20 @@ class FastCliIsolationTest(unittest.TestCase):
     proc, _ = self._probe(['config', 'set', 'runner', 'DataflowRunner'])
     self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    # All subsequent config operations (including `set` with typo validation!)
-    # hit the disk cache and never import `apache_beam`.
-    for argv in (
-        ['config', 'set', 'project', 'my-gcp-project'],
-        ['config', 'set', 'temp-location', 'gs://my-bucket/tmp'],
-        ['config', 'get', 'runner'],
-        ['config', 'list'],
-        ['config', 'use', 'dev'],
-        ['config', 'unset', 'temp-location', '--profile', 'default'],
+    # All subsequent config operations hit the disk cache and never import
+    # `apache_beam`, including rejecting an unknown option with a hint.
+    for argv, expected_code in (
+        (['config', 'set', 'project', 'my-gcp-project'], 0),
+        (['config', 'set', 'temp_location', 'gs://my-bucket/tmp'], 0),
+        (['config', 'set', 'temp-location', 'gs://my-bucket/tmp'], 2),
+        (['config', 'get', 'runner'], 0),
+        (['config', 'list'], 0),
+        (['config', 'use', 'dev'], 0),
+        (['config', 'unset', 'temp_location', '--profile', 'default'], 0),
     ):
       with self.subTest(argv=argv):
         proc, status = self._probe(argv)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.returncode, expected_code, proc.stderr)
         self.assertFalse(status['beam_imported'])
 
   def test_module_invocation_still_works(self):

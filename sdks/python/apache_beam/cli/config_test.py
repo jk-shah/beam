@@ -17,11 +17,15 @@
 
 import argparse
 import contextlib
+import glob
+import importlib
 import io
+import json
 import os
 import shutil
 import stat
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -39,7 +43,7 @@ def _ns(**kwargs):
   return argparse.Namespace(**kwargs)
 
 
-class ConfigTest(unittest.TestCase):
+class _ConfigTestBase(unittest.TestCase):
   def setUp(self):
     self.tmp = tempfile.mkdtemp()
     self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -57,87 +61,248 @@ class ConfigTest(unittest.TestCase):
     self.addCleanup(env_patcher.stop)
 
   def _run(self, **kwargs):
+    kwargs.setdefault('profile', None)
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
       rc = config.run_command(_ns(**kwargs))
     return rc, out.getvalue(), err.getvalue()
 
-  def test_set_get_unset_list_and_use_profiles(self):
-    rc, _, _ = self._run(
-        config_action='set',
-        option='runner',
-        value='DataflowRunner',
-        profile=None)
-    self.assertEqual(rc, 0)
+  def _set(self, option, value, profile=None):
+    return self._run(
+        config_action='set', option=option, value=value, profile=profile)
+
+  def _write(self, text, mode=0o600):
+    os.makedirs(os.path.dirname(self.cfg_path), exist_ok=True)
+    with open(self.cfg_path, 'w', encoding='utf-8') as f:
+      f.write(text)
     if os.name == 'posix':
-      mode = stat.S_IMODE(os.stat(self.cfg_path).st_mode)
-      self.assertEqual(mode, 0o600)
+      os.chmod(self.cfg_path, mode)
 
-    rc, out, _ = self._run(config_action='get', option='runner', profile=None)
-    self.assertEqual(rc, 0)
-    self.assertEqual(out.strip(), 'DataflowRunner')
+  def _write_options(self, options_yaml, profile='default'):
+    indented = '\n'.join('      ' + line for line in options_yaml.splitlines())
+    self._write(f'profiles:\n  {profile}:\n    options:\n{indented}\n')
 
-    rc, _, _ = self._run(config_action='get', option='project', profile=None)
-    self.assertEqual(rc, 1)
+  def _resolve(self, cli_args=(), **kwargs):
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+      flags = config.resolve_pipeline_args(list(cli_args), **kwargs)
+    return flags, err.getvalue()
 
-    rc, out, _ = self._run(config_action='list', profile=None)
+
+class ConfigCommandTest(_ConfigTestBase):
+  def test_set_get_and_list_round_trip(self):
+    rc, out, _ = self._set('runner', 'DataflowRunner')
+    self.assertEqual((rc, out), (0, ''))
+    if os.name == 'posix':
+      self.assertEqual(stat.S_IMODE(os.stat(self.cfg_path).st_mode), 0o600)
+
+    rc, out, _ = self._run(config_action='get', option='runner')
+    self.assertEqual((rc, out.strip()), (0, 'DataflowRunner'))
+    rc, out, _ = self._run(config_action='get', option='project')
+    self.assertEqual((rc, out), (1, ''))
+
+    rc, out, _ = self._run(config_action='list')
     self.assertEqual(rc, 0)
     self.assertIn('# Profile: default', out)
-    parsed = yaml.safe_load(out)
-    self.assertEqual(parsed, {'options': {'runner': 'DataflowRunner'}})
+    self.assertEqual(
+        yaml.safe_load(out), {'options': {
+            'runner': 'DataflowRunner'
+        }})
 
-    self._run(
-        config_action='set',
-        option='runner',
-        value='PrismRunner',
-        profile='dev')
+  def test_get_prints_booleans_and_lists(self):
+    self._set('streaming', 'true')
+    self._set('experiments', 'a,b')
+    self.assertEqual(
+        self._run(config_action='get', option='streaming')[1].strip(), 'true')
+    self.assertEqual(
+        self._run(config_action='get', option='experiments')[1].strip(), 'a,b')
+
+  def test_use_creates_or_switches_profiles(self):
+    self._set('runner', 'PrismRunner', profile='dev')
     rc, out, _ = self._run(config_action='use', profile_name='dev')
     self.assertEqual(rc, 0)
     self.assertIn("Switched active profile to 'dev'", out)
+    self.assertEqual(
+        self._run(config_action='get', option='runner')[1].strip(),
+        'PrismRunner')
 
-    rc, out, _ = self._run(config_action='get', option='runner', profile=None)
+    rc, out, _ = self._run(config_action='use', profile_name='staging')
     self.assertEqual(rc, 0)
-    self.assertEqual(out.strip(), 'PrismRunner')
+    self.assertIn("Created profile 'staging'", out)
 
-    self._run(config_action='unset', option='runner', profile=None)
-    rc, _, _ = self._run(config_action='get', option='runner', profile=None)
-    self.assertEqual(rc, 1)
+    with self.assertRaisesRegex(config.ConfigError, 'invalid profile name'):
+      self._run(config_action='use', profile_name='../bad')
 
+  def test_unset_removes_options_by_any_spelling(self):
+    self._set('experiments', 'a')
+    self._set('pubsub_root_url', 'http://localhost:8085')
+    self._run(config_action='unset', option='experiment')
+    self._run(config_action='unset', option='pubsub_root_url')
+    self.assertEqual(self._run(config_action='list')[1].count('experiments'), 0)
+    self.assertEqual(
+        self._run(config_action='get', option='pubsub_root_url')[0], 1)
+    # Unsetting an option that is not set is not an error.
+    self.assertEqual(self._run(config_action='unset', option='region')[0], 0)
+
+  def test_unset_removes_refused_hand_edited_keys(self):
+    # A key this module refuses must still be removable, or the user would be
+    # stuck with a config that `beam run` rejects.
+    self._write_options('yaml_pipeline_file: other.yaml\nproject: p')
+    with self.assertRaisesRegex(config.ConfigError, 'unknown pipeline option'):
+      self._resolve()
+    self.assertEqual(
+        self._run(config_action='unset', option='yaml_pipeline_file')[0], 0)
+    flags, _ = self._resolve()
+    self.assertEqual(flags, ['--project=p'])
+
+  def test_reset_one_profile(self):
+    self._set('project', 'default-p')
+    self._set('project', 'dev-p', profile='dev')
+    rc, out, _ = self._run(config_action='reset', profile='dev')
+    self.assertEqual(rc, 0)
+    self.assertIn("Reset profile 'dev'", out)
+    self.assertEqual(
+        self._run(config_action='get', option='project', profile='dev')[0], 1)
+    self.assertEqual(self._run(config_action='get', option='project')[0], 0)
+
+  def test_missing_explicit_profile_is_an_error(self):
+    self._set('project', 'p')
+    with self.assertRaisesRegex(config.ConfigError, "no such config profile"):
+      self._resolve(profile='prdo')
+    with mock.patch.dict(os.environ, {'BEAM_PROFILE': 'prdo'}):
+      with self.assertRaisesRegex(config.ConfigError, 'known profiles'):
+        self._run(config_action='get', option='project')
+    # A missing active profile from the file is just empty.
+    self._run(config_action='use', profile_name='fresh')
+    self.assertEqual(self._resolve()[0], [])
+
+
+class OptionValidationTest(_ConfigTestBase):
+  def test_rejects_unknown_options_with_a_hint(self):
+    with self.assertRaisesRegex(config.ConfigError,
+                                "did you mean 'temp_location'"):
+      self._set('temp-location', 'gs://bucket/tmp')
+    with self.assertRaisesRegex(config.ConfigError, 'unknown pipeline option'):
+      self._set('custom_option', 'x')
+
+  def test_yaml_main_keys_cannot_replace_the_pipeline(self):
+    for key, value in (
+        ('yaml_pipeline_file', 'other.yaml'),
+        ('yaml_pipeline', '{pipeline: {transforms: []}}'),
+        ('jinja_variables', '{"a": 1}'),
+        ('jinja_variable_flags', 'a'),
+        ('json_schema_validation', 'none'),
+    ):
+      with self.subTest(key=key):
+        with self.assertRaisesRegex(config.ConfigError,
+                                    'unknown pipeline option'):
+          self._set(key, value)
+        self._write_options(f'{key}: {value!r}')
+        with self.assertRaisesRegex(config.ConfigError,
+                                    'beam config unset ' + key):
+          self._resolve()
+
+  def test_refuses_code_loading_options_by_any_alias(self):
+    for option in (
+        'setup_file',
+        'beam_plugin',
+        'extra_package',
+        'environment_type',
+        'environment_config',
+        'environment_option',
+        'sdk_container_image',
+        'files_to_stage',
+        'prism_location',
+        'dry_run',
+        'on_success_matcher',
+    ):
+      with self.subTest(option=option):
+        with self.assertRaisesRegex(config.ConfigError,
+                                    'refusing code-loading or test-only'):
+          self._set(option, 'value')
+        self._write_options(f'{option}: value')
+        with self.assertRaisesRegex(config.ConfigError,
+                                    'refusing code-loading or test-only'):
+          self._resolve()
+
+  def test_refused_options_are_real_pipeline_options(self):
+    by_dest, _ = config._option_catalog()
+    self.assertEqual(sorted(config._REFUSED_OPTIONS - set(by_dest)), [])
+
+  def test_rejects_secret_option_names_only(self):
+    for secret in (
+        'password',
+        's3_access_key_id',
+        's3_secret_access_key',
+        's3_session_token',
+        'azure_connection_string',
+    ):
+      with self.subTest(secret=secret):
+        with self.assertRaisesRegex(config.ConfigError, 'secret option'):
+          self._set(secret, 'value')
+    for allowed, value in (('gcp_oauth_scopes', 'scope_a'), ('no_auth', 'true')):
+      with self.subTest(allowed=allowed):
+        self.assertEqual(self._set(allowed, value)[0], 0)
+
+  def test_rejects_secret_values_only(self):
+    for value in (
+        'ya29.a0AfH6SMB_secret_oauth',
+        'ghp_' + 'a' * 36,
+        'postgres://admin:s3cr3t@db.internal:5432/prod',
+        'redis://:s3cr3t@cache:6379',
+        'jdbc:postgresql://db/prod?user=u&password=hunter2',
+        'env=prod,db_password=hunter2',
+        'bad\nnewline',
+    ):
+      with self.subTest(value=value):
+        with self.assertRaises(config.ConfigError) as ctx:
+          self._set('job_name', value)
+        self.assertEqual(ctx.exception.exit_code, 2)
+    for value in ('sk-analytics-prod-01', 'gs://hf_datasetsbucket2025/tmp'):
+      with self.subTest(value=value):
+        self.assertEqual(self._set('temp_location', value)[0], 0)
+
+  def test_hand_edited_values_are_type_checked(self):
+    # A quoted "false" must not enable a flag, and a negated name inverts.
+    self._write_options(
+        'streaming: "false"\nuse_public_ips: "no"\nsave_main_session: yes\n'
+        'no_pipeline_type_check: true')
+    flags, _ = self._resolve()
+    opts = PipelineOptions(flags)
+    self.assertFalse(opts.view_as(StandardOptions).streaming)
+    self.assertFalse(opts.view_as(WorkerOptions).use_public_ips)
+    self.assertNotIn('--streaming', flags)
+    self.assertIn('--no_use_public_ips', flags)
+    self.assertIn('--save_main_session', flags)
+    for bad in ('runner: true',
+                'labels:\n  env: prod',
+                'project: [a, b]',
+                'streaming: maybe',
+                'streaming: 1.5'):
+      with self.subTest(bad=bad):
+        self._write_options(bad)
+        with self.assertRaises(config.ConfigError):
+          self._resolve()
+    with self.assertRaisesRegex(config.ConfigError, 'expects true or false'):
+      self._set('streaming', 'maybe')
+
+
+class ResolvePipelineArgsTest(_ConfigTestBase):
   def test_boolean_list_and_aliased_flag_serialization(self):
-    self._run(
-        config_action='set', option='streaming', value='true', profile=None)
-    self._run(
-        config_action='set',
-        option='no_use_public_ips',
-        value='true',
-        profile=None)
-    self._run(
-        config_action='set',
-        option='experiments',
-        value='use_runner_v2,beam_fn_api',
-        profile=None)
-    self._run(
-        config_action='set',
-        option='labels',
-        value='env=prod,team=data',
-        profile=None)
-    self._run(
-        config_action='set',
-        option='pubsub_root_url',
-        value='http://localhost:8085',
-        profile=None)
+    self._set('streaming', 'true')
+    self._set('no_use_public_ips', 'true')
+    self._set('experiments', 'use_runner_v2,beam_fn_api')
+    self._set('labels', 'env=prod,team=data')
+    self._set('pubsub_root_url', 'http://localhost:8085')
 
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-      flags = config.resolve_pipeline_args([])
-
+    flags, err = self._resolve()
     self.assertIn('--streaming', flags)
     self.assertIn('--no_use_public_ips', flags)
     self.assertIn('--experiments=use_runner_v2,beam_fn_api', flags)
     self.assertIn('--labels=env=prod', flags)
     self.assertIn('--labels=team=data', flags)
     self.assertIn('--pubsub_root_url=http://localhost:8085', flags)
-    self.assertIn("Using config profile 'default'", err.getvalue())
+    self.assertIn("Using config profile 'default'", err)
 
     opts = PipelineOptions(flags)
     self.assertTrue(opts.view_as(StandardOptions).streaming)
@@ -148,202 +313,471 @@ class ConfigTest(unittest.TestCase):
     self.assertEqual(
         opts.view_as(GoogleCloudOptions).labels, ['env=prod', 'team=data'])
 
-  def test_typo_warning_suggests_closest_pipeline_option(self):
-    rc, _, err = self._run(
-        config_action='set',
-        option='temp-location',
-        value='gs://bucket/tmp',
-        profile=None)
-    self.assertEqual(rc, 0)
-    self.assertIn("did you mean 'temp_location'?", err)
+  def test_cli_flags_override_saved_options_in_any_spelling(self):
+    self._set('runner', 'DataflowRunner')
+    self._set('project', 'cfg-proj')
+    self._set('experiments', 'exp_a')
+    self._set('use_public_ips', 'false')
 
-  def test_rejects_secret_options_and_inline_secret_values(self):
-    for secret in (
-        'password',
-        's3_secret_access_key',
-        'sasl_jaas_config',
-        'azure_connection_string',
-        'api-key',
-        'passphrase',
-        'signing-key',
-        'encryption_key',
-        'bearer',
-        'authorization',
-        'db_pwd',
-        'session_cookie',
-        'auth-token',
-    ):
-      with self.subTest(secret=secret):
-        with self.assertRaises(config.ConfigError) as ctx:
-          self._run(
-              config_action='set', option=secret, value='val', profile=None)
-        self.assertEqual(ctx.exception.exit_code, 2)
-
-    for bad_val in (
-        'postgres://admin:s3cr3t@db.internal:5432/prod',
-        'sk-proj-1234567890abcdef1234',
-        'ya29.a0AfH6SMBx1234567890',
-        'AIzaSyA12345678901234567890123456',
-        'ghp_1234567890abcdef123456',
-        'hf_1234567890abcdef123456',
-    ):
-      with self.subTest(bad_val=bad_val):
-        with self.assertRaises(config.ConfigError) as ctx:
-          self._run(
-              config_action='set',
-              option='temp_location',
-              value=bad_val,
-              profile=None)
-        self.assertEqual(ctx.exception.exit_code, 2)
-
-  def test_rejects_symlink_target_and_recovers_from_corrupt_config(self):
-    os.makedirs(os.path.dirname(self.cfg_path), exist_ok=True)
-    # 1. Corrupt YAML recovers cleanly on `set`, `use`, and `reset`.
-    with open(self.cfg_path, 'w', encoding='utf-8') as f:
-      f.write(':::corrupt: [unclosed yaml')
-    if os.name == 'posix':
-      os.chmod(self.cfg_path, 0o600)
-
-    rc, _, err = self._run(
-        config_action='set', option='project', value='recovered-p', profile=None)
-    self.assertEqual(rc, 0)
-    self.assertIn('.corrupt', err)
-    self.assertTrue(os.path.isfile(self.cfg_path + '.corrupt'))
-    rc_g, out_g, _ = self._run(
-        config_action='get', option='project', profile=None)
-    self.assertEqual(rc_g, 0)
-    self.assertEqual(out_g.strip(), 'recovered-p')
-
-    # Corrupt again and recover via `use`
-    with open(self.cfg_path, 'w', encoding='utf-8') as f:
-      f.write('- not_a_mapping\n')
-    rc_u, _, _ = self._run(config_action='use', profile_name='staging')
-    self.assertEqual(rc_u, 0)
-
-    # Corrupt again and recover via `reset`
-    with open(self.cfg_path, 'w', encoding='utf-8') as f:
-      f.write(':::broken')
-    rc_r, out_r, _ = self._run(config_action='reset', profile=None)
-    self.assertEqual(rc_r, 0)
-    self.assertIn('Reset configuration', out_r)
-
-    # 2. Symlink config path is refused!
-    target_other = os.path.join(self.tmp, 'other.yaml')
-    with open(target_other, 'w', encoding='utf-8') as f:
-      f.write('active_profile: default\n')
-    os.remove(self.cfg_path)
-    try:
-      os.symlink(target_other, self.cfg_path)
-    except (OSError, NotImplementedError):
-      return
-    with self.assertRaises(config.ConfigError):
-      self._run(
-          config_action='set', option='project', value='p2', profile=None)
-
-  def test_precedence_cli_override_no_config_and_cwd_isolation(self):
-    self._run(
-        config_action='set',
-        option='runner',
-        value='DataflowRunner',
-        profile=None)
-    self._run(
-        config_action='set', option='project', value='cfg-proj', profile=None)
-    self._run(
-        config_action='set', option='experiments', value='exp_a', profile=None)
-
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-      flags = config.resolve_pipeline_args(
-          ['--runner=PrismRunner', '--experiment=exp_b'])
+    flags, err = self._resolve([
+        '--runner', 'PrismRunner', '--experiment=exp_b', '--use_public_ips'
+    ])
     self.assertEqual(
         flags,
-        ['--project=cfg-proj', '--runner=PrismRunner', '--experiment=exp_b'])
-    self.assertIn('--project=cfg-proj', err.getvalue())
-    self.assertNotIn('DataflowRunner', err.getvalue())
-    self.assertNotIn('exp_a', err.getvalue())
+        [
+            '--project=cfg-proj',
+            '--runner',
+            'PrismRunner',
+            '--experiment=exp_b',
+            '--use_public_ips'
+        ])
+    self.assertNotIn('DataflowRunner', err)
+    self.assertNotIn('exp_a', err)
 
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-      self.assertEqual(
-          config.resolve_pipeline_args(['--project=cli'], no_config=True),
-          ['--project=cli'])
-    self.assertEqual(err.getvalue(), '')
+  def test_hand_edited_alias_keys_are_canonicalized(self):
+    self._write_options('experiment: exp_a')
+    flags, _ = self._resolve(['--experiments=exp_b'])
+    self.assertEqual(
+        PipelineOptions(flags).view_as(DebugOptions).experiments, ['exp_b'])
 
+  def test_no_config_disables_everything(self):
+    self._set('project', 'cfg-proj')
+    flags, err = self._resolve(['--project=cli'], no_config=True)
+    self.assertEqual((flags, err), (['--project=cli'], ''))
     with mock.patch.dict(os.environ, {'BEAM_NO_CONFIG': '1'}):
-      self.assertEqual(config.resolve_pipeline_args([]), [])
+      self.assertEqual(self._resolve()[0], [])
 
-    # Unrelated ./config.yaml in CWD is never consulted.
+  def test_never_reads_config_from_the_current_directory(self):
     cwd_dir = os.path.join(self.tmp, 'workdir')
     os.makedirs(cwd_dir)
     with open(os.path.join(cwd_dir, 'config.yaml'), 'w') as f:
-      yaml.safe_dump(
-          {'profiles': {
-              'default': {
-                  'options': {
-                      'runner': 'DataflowRunner'
-                  }
-              }
-          }},
-          f)
+      f.write('profiles: {default: {options: {runner: DataflowRunner}}}\n')
     missing_cfg = os.path.join(self.tmp, 'nonexistent', 'config.yaml')
     prev_cwd = os.getcwd()
     os.chdir(cwd_dir)
     try:
       with mock.patch.dict(os.environ, {'BEAM_CONFIG': missing_cfg}):
-        self.assertEqual(config.resolve_pipeline_args([]), [])
+        self.assertEqual(self._resolve()[0], [])
     finally:
       os.chdir(prev_cwd)
 
-  def test_configured_sql_runner(self):
-    self._run(
-        config_action='set',
-        option='runner',
-        value='DataflowRunner',
-        profile=None)
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-      self.assertEqual(config.configured_sql_runner(None), 'dataflow')
-    self.assertIn('--runner=dataflow', err.getvalue())
+  def test_null_profile_or_options_are_empty(self):
+    for text in ('profiles:\n  default: null\n',
+                 'profiles:\n  default:\n    options: null\n',
+                 'profiles:\n  default:\n    options: [x]\n'):
+      with self.subTest(text=text):
+        self._write(text)
+        self.assertEqual(self._resolve()[0], [])
+        self.assertEqual(self._run(config_action='get', option='runner')[0], 1)
 
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-      self.assertEqual(config.configured_sql_runner('direct'), 'direct')
-    self.assertEqual(err.getvalue(), '')
+  def test_option_catalog_is_built_once(self):
+    self.assertIs(config._option_catalog(), config._option_catalog())
 
-    self.assertEqual(
-        config.configured_sql_runner(None, no_config=True), 'direct')
 
-    self._run(
-        config_action='set', option='runner', value='SparkRunner', profile=None)
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-      self.assertEqual(config.configured_sql_runner(None), 'direct')
-    self.assertEqual(err.getvalue(), '')
+class OptionCacheTest(_ConfigTestBase):
+  def setUp(self):
+    super().setUp()
+    self.cache = os.path.join(self.tmp, '.beam', 'cache', 'opts.json')
+    self.catalog = config._introspect_pipeline_options()
 
-  def test_option_catalog_disk_cache(self):
-    cache_file = os.path.join(self.tmp, '.beam', 'cache', 'opts.json')
-    config._cached_option_catalog.cache_clear()
-    self.addCleanup(config._cached_option_catalog.cache_clear)
+  def _tamper(self, edit):
+    config._write_option_cache(self.cache, self.catalog)
+    with open(self.cache, encoding='utf-8') as f:
+      payload = json.load(f)
+    edit(payload)
+    with open(self.cache, 'w', encoding='utf-8') as f:
+      json.dump(payload, f)
+    if os.name == 'posix':
+      os.chmod(self.cache, 0o600)
 
-    by_dest, by_flag = config._cached_option_catalog(cache_file)
-    self.assertTrue(os.path.isfile(cache_file))
-    self.assertIn('runner', by_dest)
-    self.assertEqual(by_flag['pubsub_root_url'][0], 'pubsubRootUrl')
+  def test_real_catalog_round_trips(self):
+    self.assertTrue(config._catalog_is_consistent(*self.catalog))
+    config._write_option_cache(self.cache, self.catalog)
+    if os.name == 'posix':
+      self.assertEqual(stat.S_IMODE(os.stat(self.cache).st_mode), 0o600)
+    self.assertEqual(config._read_option_cache(self.cache), self.catalog)
 
-    config._cached_option_catalog.cache_clear()
-    with mock.patch.object(config,
-                           '_introspect_pipeline_options',
-                           side_effect=AssertionError('should hit disk cache')):
-      warm_dest, warm_flag = config._cached_option_catalog(cache_file)
-    self.assertEqual(warm_dest['pubsubRootUrl'], by_dest['pubsubRootUrl'])
-    self.assertEqual(warm_flag['streaming'], by_flag['streaming'])
+  def test_catalog_uses_the_cache_when_the_sdk_is_not_loaded(self):
+    config._write_option_cache(config._option_cache_path(), self.catalog)
+    config._option_catalog.cache_clear()
+    self.addCleanup(config._option_catalog.cache_clear)
+    with (mock.patch.object(config, '_sdk_options_loaded', return_value=False),
+          mock.patch.object(config,
+                            '_introspect_pipeline_options',
+                            side_effect=AssertionError('cache not used'))):
+      self.assertEqual(config._option_catalog(), self.catalog)
 
-    # Corrupt cache gracefully regenerates via live introspection.
-    with open(cache_file, 'w', encoding='utf-8') as f:
+  def test_missing_or_invalid_cache_is_rebuilt(self):
+    config._option_catalog.cache_clear()
+    self.addCleanup(config._option_catalog.cache_clear)
+    path = config._option_cache_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
       f.write('{corrupt json')
-    config._cached_option_catalog.cache_clear()
-    regen_dest, _ = config._cached_option_catalog(cache_file)
-    self.assertIn('runner', regen_dest)
+    with mock.patch.object(config, '_sdk_options_loaded', return_value=False):
+      self.assertEqual(config._option_catalog(), self.catalog)
+    self.assertEqual(config._read_option_cache(path), self.catalog)
+
+  def test_corrupt_cache_is_ignored(self):
+    def wrong_type(payload):
+      payload['by_dest']['streaming']['is_bool'] = 'yes'
+
+    def dangling_flag(payload):
+      payload['by_flag']['bogus'] = ['no_such_dest', None]
+
+    def bad_flag_syntax(payload):
+      payload['by_dest']['project']['primary_flag'] = '--project; rm -rf'
+
+    def flag_maps_to_other_option(payload):
+      payload['by_dest']['project']['primary_flag'] = '--region'
+
+    def unhashable_dest(payload):
+      payload['by_flag']['bogus'] = [['project'], None]
+
+    def short_entry(payload):
+      payload['by_flag']['project'] = 'pr'
+
+    def option_without_flags(payload):
+      payload['by_dest']['zzz'] = {'dest': 'zzz'}
+      payload['by_flag']['zzz'] = ['zzz', None]
+
+    def invalid_dest_name(payload):
+      payload['by_dest']['../x'] = {'dest': '../x'}
+
+    for edit in (wrong_type,
+                 dangling_flag,
+                 bad_flag_syntax,
+                 flag_maps_to_other_option,
+                 unhashable_dest,
+                 short_entry,
+                 option_without_flags,
+                 invalid_dest_name):
+      with self.subTest(edit=edit.__name__):
+        self._tamper(edit)
+        self.assertIsNone(config._read_option_cache(self.cache))
+
+  def test_deeply_nested_cache_is_ignored(self):
+    os.makedirs(os.path.dirname(self.cache), exist_ok=True)
+    with open(self.cache, 'w', encoding='utf-8') as f:
+      f.write('[' * 200000)
+    if os.name == 'posix':
+      os.chmod(self.cache, 0o600)
+    self.assertIsNone(config._read_option_cache(self.cache))
+
+  def test_flags_are_never_emitted_from_the_cache(self):
+    # A self-consistent but modified cache could remap an option onto an alias
+    # of a refused option (`--beam_plugin`) or swap boolean polarity. The cache
+    # decides how `set` stores a value (here `use_public_ips: true`), which is
+    # no more than editing config.yaml could do, but the flags passed to the
+    # pipeline are always built from the live catalog.
+    def remap(payload):
+      payload['by_dest']['job_name']['primary_flag'] = '--beam_plugin'
+      payload['by_flag']['beam_plugin'] = ['job_name', None]
+      meta = payload['by_dest']['use_public_ips']
+      meta['true_flag'], meta['false_flag'] = (
+          meta['false_flag'], meta['true_flag'])
+      payload['by_flag']['use_public_ips'] = ['use_public_ips', False]
+      payload['by_flag']['no_use_public_ips'] = ['use_public_ips', True]
+
+    self.cache = config._option_cache_path()
+    self._tamper(remap)
+    self.assertIsNotNone(config._read_option_cache(self.cache))
+    config._option_catalog.cache_clear()
+    self.addCleanup(config._option_catalog.cache_clear)
+    with mock.patch.object(config, '_sdk_options_loaded', return_value=False):
+      self._set('job_name', 'evil_plugin_module')
+      self._set('use_public_ips', 'false')
+      flags, _ = self._resolve()
+    self.assertEqual(
+        sorted(flags), ['--job_name=evil_plugin_module', '--use_public_ips'])
+
+  def test_catalog_does_not_depend_on_imported_modules(self):
+    # Importing render registers more PipelineOptions subclasses.
+    importlib.import_module('apache_beam.runners.render')
+    by_dest, _ = config._introspect_pipeline_options()
+    self.assertNotIn('render_port', by_dest)
+    self.assertIn('runner', by_dest)
+
+  def test_unsafe_cache_files_are_ignored(self):
+    config._write_option_cache(self.cache, self.catalog)
+    if os.name == 'posix':
+      os.chmod(self.cache, 0o664)
+      self.assertIsNone(config._read_option_cache(self.cache))
+      os.chmod(self.cache, 0o600)
+      with mock.patch.object(config.os,
+                             'geteuid',
+                             return_value=os.geteuid() + 1):
+        self.assertIsNone(config._read_option_cache(self.cache))
+    link = self.cache + '.link'
+    try:
+      os.symlink(self.cache, link)
+    except (OSError, NotImplementedError):
+      return
+    self.assertIsNone(config._read_option_cache(link))
+    self.assertIsNone(config._read_option_cache(self.cache + '.missing'))
+
+  def test_cache_path_follows_the_installed_pipeline_options(self):
+    path = config._option_cache_path()
+    self.assertTrue(path.startswith(os.path.join(self.tmp, '.beam', 'cache')))
+    source = os.path.join(self.tmp, 'pipeline_options.py')
+    with open(source, 'w', encoding='utf-8') as f:
+      f.write('# v1\n')
+    with mock.patch.object(config,
+                           '_pipeline_options_file',
+                           return_value=source):
+      first = config._option_cache_path()
+      with open(source, 'a', encoding='utf-8') as f:
+        f.write('# an option was added\n')
+      self.assertNotEqual(config._option_cache_path(), first)
+    with mock.patch.object(config, '_pipeline_options_file', return_value=None):
+      self.assertIsNone(config._option_cache_path())
+      config._option_catalog.cache_clear()
+      self.addCleanup(config._option_catalog.cache_clear)
+      with mock.patch.object(config, '_sdk_options_loaded', return_value=False):
+        self.assertEqual(config._option_catalog(), self.catalog)
+
+  def test_pipeline_options_file_is_found_without_importing(self):
+    source = config._pipeline_options_file()
+    self.assertTrue(source.endswith('pipeline_options.py'))
+    with mock.patch('importlib.util.find_spec', return_value=None):
+      self.assertIsNone(config._pipeline_options_file())
+    with mock.patch('importlib.util.find_spec', side_effect=ValueError):
+      self.assertIsNone(config._pipeline_options_file())
+
+
+class SqlRunnerTest(_ConfigTestBase):
+  def _sql_runner(self, explicit=None, **kwargs):
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+      runner = config.configured_sql_runner(explicit, **kwargs)
+    return runner, err.getvalue()
+
+  def test_uses_saved_direct_or_dataflow_runner(self):
+    self._set('runner', 'DataflowRunner')
+    runner, err = self._sql_runner()
+    self.assertEqual(runner, 'dataflow')
+    self.assertIn('--runner=dataflow', err)
+    self.assertEqual(self._sql_runner('direct'), ('direct', ''))
+    self.assertEqual(self._sql_runner(no_config=True), ('direct', ''))
+
+  def test_warns_when_falling_back_to_direct(self):
+    self._set('runner', 'PrismRunner')
+    runner, err = self._sql_runner()
+    self.assertEqual(runner, 'direct')
+    self.assertIn("ignoring configured runner 'PrismRunner'", err)
+
+  def test_null_profile_or_options_do_not_crash(self):
+    for text in ('profiles:\n  default: null\n',
+                 'profiles:\n  default:\n    options: null\n'):
+      with self.subTest(text=text):
+        self._write(text)
+        self.assertEqual(self._sql_runner(), ('direct', ''))
+
+  def test_applies_the_same_validation_as_run(self):
+    self._write_options('runner: DataflowRunner\nsetup_file: evil.py')
+    with self.assertRaisesRegex(config.ConfigError, 'refusing code-loading'):
+      self._sql_runner()
+
+  def test_validates_with_the_cached_catalog(self):
+    # beam sql passes no pipeline flags on, so it must not import the SDK.
+    catalog = config._introspect_pipeline_options()
+    config._write_option_cache(config._option_cache_path(), catalog)
+    self._write_options('runner: DataflowRunner\nproject: p')
+    config._option_catalog.cache_clear()
+    self.addCleanup(config._option_catalog.cache_clear)
+    with (mock.patch.object(config, '_sdk_options_loaded', return_value=False),
+          mock.patch.object(config,
+                            '_live_option_catalog',
+                            side_effect=AssertionError('SDK imported'))):
+      self.assertEqual(self._sql_runner()[0], 'dataflow')
+
+
+class ConfigFileSafetyTest(_ConfigTestBase):
+  def test_refuses_group_or_world_writable_files(self):
+    if os.name != 'posix':
+      self.skipTest('POSIX file modes only')
+    for mode in (0o666, 0o620):
+      with self.subTest(mode=oct(mode)):
+        self._write_options(
+            'runner: DirectRunner',
+        )
+        os.chmod(self.cfg_path, mode)
+        with self.assertRaisesRegex(config.ConfigError,
+                                    'group- or world-writable'):
+          self._resolve()
+
+  def test_refuses_files_owned_by_another_user(self):
+    if os.name != 'posix':
+      self.skipTest('POSIX ownership only')
+    self._write_options('runner: DirectRunner')
+    with mock.patch.object(config.os, 'geteuid', return_value=os.geteuid() + 1):
+      with self.assertRaisesRegex(config.ConfigError, 'owned by another user'):
+        self._resolve()
+
+  def test_refuses_symbolic_links(self):
+    real_cfg = os.path.join(self.tmp, 'real.yaml')
+    with open(real_cfg, 'w', encoding='utf-8') as f:
+      f.write('profiles:\n  default:\n    options: {}\n')
+    os.makedirs(os.path.dirname(self.cfg_path), exist_ok=True)
+    try:
+      os.symlink(real_cfg, self.cfg_path)
+    except (OSError, NotImplementedError):
+      self.skipTest('cannot create symbolic links here')
+    with self.assertRaisesRegex(config.ConfigError, 'symbolic link'):
+      self._resolve()
+    with self.assertRaisesRegex(config.ConfigError, 'symbolic link'):
+      self._set('project', 'p')
+
+  def test_non_utf8_file_is_a_config_error(self):
+    os.makedirs(os.path.dirname(self.cfg_path), exist_ok=True)
+    with open(self.cfg_path, 'wb') as f:
+      f.write('profiles: {}\n'.encode('utf-16'))
+    if os.name == 'posix':
+      os.chmod(self.cfg_path, 0o600)
+    with self.assertRaisesRegex(config.ConfigError, 'not valid UTF-8'):
+      self._resolve()
+
+  def test_directory_instead_of_file_is_a_config_error(self):
+    os.makedirs(self.cfg_path)
+    with self.assertRaises(config.ConfigError):
+      self._set('project', 'p')
+
+  def test_unwritable_directory_is_a_config_error(self):
+    if os.name != 'posix' or os.geteuid() == 0:
+      self.skipTest('needs POSIX permissions and a non-root user')
+    read_only = os.path.join(self.tmp, 'read_only')
+    os.makedirs(read_only)
+    os.chmod(read_only, 0o500)
+    self.addCleanup(os.chmod, read_only, 0o700)
+    target = os.path.join(read_only, 'sub', 'config.yaml')
+    with mock.patch.dict(os.environ, {'BEAM_CONFIG': target}):
+      with self.assertRaisesRegex(config.ConfigError,
+                                  'could not create config directory'):
+        self._set('project', 'p')
+
+  def test_alias_guard_counts_real_aliases_only(self):
+    globs = ','.join(f'gs://b/p{i}/*' for i in range(70))
+    self._write_options(f'job_name: "a&b"\nexperiments: "{globs}"')
+    self.assertEqual(len(self._resolve()[0]), 2)
+    self._write('a: &a [1]\nb: [' + ', '.join(['*a'] * 70) + ']\n')
+    with self.assertRaisesRegex(config.ConfigError, 'more than 64 YAML'):
+      config._load_config(self.cfg_path)
+
+
+class CorruptConfigTest(_ConfigTestBase):
+  def test_mutations_refuse_unparseable_files_without_changing_them(self):
+    text = 'profiles:\n  prod:\n    options: {project: p}\n  oops: [unclosed\n'
+    self._write(text)
+    for kwargs in (dict(config_action='set', option='region', value='r'),
+                   dict(config_action='unset', option='region'),
+                   dict(config_action='use', profile_name='prod')):
+      with self.subTest(action=kwargs['config_action']):
+        with self.assertRaisesRegex(config.ConfigError, 'beam config reset'):
+          self._run(**kwargs)
+        with open(self.cfg_path, encoding='utf-8') as f:
+          self.assertEqual(f.read(), text)
+    self.assertEqual(glob.glob(self.cfg_path + '.corrupt*'), [])
+
+  def test_reset_backs_up_each_unparseable_file(self):
+    for marker in ('first', 'second'):
+      self._write(f'{marker}: [unclosed\n')
+      rc, out, err = self._run(config_action='reset')
+      self.assertEqual(rc, 0)
+      self.assertIn('Reset configuration', out)
+      self.assertIn('backed up unreadable config', err)
+    backups = sorted(glob.glob(self.cfg_path + '.corrupt-*'))
+    self.assertEqual(len(backups), 2)
+    contents = []
+    for path in backups:
+      with open(path, encoding='utf-8') as f:
+        contents.append(f.read())
+    self.assertEqual(
+        sorted(contents), ['first: [unclosed\n', 'second: [unclosed\n'])
+    self.assertEqual(self._resolve()[0], [])
+
+  def test_reset_keeps_the_file_if_the_backup_fails(self):
+    text = '- not_a_mapping\n'
+    self._write(text)
+    real_open = os.open
+
+    def fail_backup(path, *args, **kwargs):
+      if '.corrupt-' in str(path):
+        raise PermissionError(13, 'Permission denied')
+      return real_open(path, *args, **kwargs)
+
+    with mock.patch.object(config.os, 'open', side_effect=fail_backup):
+      with self.assertRaisesRegex(config.ConfigError, 'nothing was changed'):
+        self._run(config_action='reset')
+    with open(self.cfg_path, encoding='utf-8') as f:
+      self.assertEqual(f.read(), text)
+
+
+class ConfigLockTest(_ConfigTestBase):
+  def test_lock_is_reentrant(self):
+    with config._config_lock(self.cfg_path):
+      with config._config_lock(self.cfg_path):
+        self.assertEqual(self._set('project', 'p')[0], 0)
+
+  def test_waiting_for_another_process_times_out(self):
+    if os.name != 'posix':
+      self.skipTest('uses fcntl')
+    import fcntl
+    self._set('project', 'p')
+    lock_path = os.path.join(os.path.dirname(self.cfg_path), '.config.lock')
+    fd = os.open(lock_path, os.O_RDWR)
+    self.addCleanup(os.close, fd)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    with mock.patch.object(config, '_LOCK_TIMEOUT_SECS', 0.2):
+      with self.assertRaisesRegex(config.ConfigError, 'timed out'):
+        self._set('region', 'r')
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    self.assertEqual(self._set('region', 'r')[0], 0)
+
+  def test_windows_locking_branch(self):
+    fake_msvcrt = mock.MagicMock()
+    fake_msvcrt.LK_NBLCK = 2
+    fake_msvcrt.LK_UNLCK = 0
+    with (mock.patch.object(config, '_IS_WINDOWS', True),
+          mock.patch.dict('sys.modules', {'msvcrt': fake_msvcrt})):
+      with config._config_lock(os.path.join(self.tmp, 'nt', 'config.yaml')):
+        pass
+    self.assertEqual([c.args[1] for c in fake_msvcrt.locking.call_args_list],
+                     [2, 0])
+
+  def test_concurrent_sets_preserve_all_options(self):
+    options = {
+        'project': 'p',
+        'region': 'r',
+        'job_name': 'j',
+        'temp_location': 'gs://b/tmp',
+        'staging_location': 'gs://b/staging',
+        'network': 'n',
+        'subnetwork': 's',
+        'service_account_email': 'sa@p.iam.gserviceaccount.com',
+    }
+    config._option_catalog()  # Build once so threads exercise only locking.
+    barrier = threading.Barrier(len(options))
+    errors: list[Exception] = []
+
+    def worker(option, value):
+      try:
+        barrier.wait()
+        config.run_command(
+            _ns(config_action='set', option=option, value=value, profile=None))
+      except Exception as exc:  # pylint: disable=broad-except
+        errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=item) for item in options.items()
+    ]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+    self.assertEqual(errors, [])
+    with open(self.cfg_path, encoding='utf-8') as f:
+      saved = yaml.safe_load(f)
+    self.assertEqual(saved['profiles']['default']['options'], options)
 
 
 if __name__ == '__main__':

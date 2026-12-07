@@ -2082,7 +2082,9 @@ def _build_parser():
       '--runner',
       default=None,
       metavar='RUNNER',
-      help='runner to include: direct (default) or dataflow')
+      help=(
+          'runner to include: direct or dataflow (default: the runner saved '
+          'with beam config if it is one of these, else direct)'))
   sql_parser.add_argument(
       '--io',
       dest='ios',
@@ -2597,6 +2599,8 @@ def _resolve_config_args(args, pipeline_args: list[str]) -> list[str]:
         no_config=bool(getattr(args, 'no_config', False)))
   except config.ConfigError as e:
     raise _CliError(str(e), e.exit_code) from None
+  except OSError as e:
+    raise _CliError(f'could not use beam config: {e}', EXIT_USAGE) from None
 
 
 def _extract_project_from_args(resolved_args: list[str]) -> str | None:
@@ -2630,6 +2634,8 @@ def _config(args, extra_args, *, json_session, t0: float) -> int:
       rc = config.run_command(args)
   except config.ConfigError as e:
     raise _CliError(str(e), e.exit_code) from None
+  except OSError as e:
+    raise _CliError(f'could not use beam config: {e}', EXIT_USAGE) from None
 
   if json_session.enabled:
     text_out = buf.getvalue().strip()
@@ -2654,12 +2660,17 @@ def _sql(args, sqlline_args, *, json_session, t0: float) -> int:
   from . import sql
   if sqlline_args and sqlline_args[0] == '--':
     sqlline_args = sqlline_args[1:]
-  try:
-    if args.list_versions or args.list_ios or args.list_runners:
-      runner = args.runner or 'direct'
-    else:
+  if args.list_versions or args.list_ios or args.list_runners:
+    runner = args.runner or 'direct'
+  else:
+    try:
       runner = config.configured_sql_runner(
           args.runner, profile=args.profile, no_config=args.no_config)
+    except config.ConfigError as e:
+      raise _CliError(str(e), e.exit_code) from None
+    except OSError as e:
+      raise _CliError(f'could not use beam config: {e}', EXIT_USAGE) from None
+  try:
     rc = sql.run(
         version=args.version,
         runner=runner,
@@ -2678,7 +2689,7 @@ def _sql(args, sqlline_args, *, json_session, t0: float) -> int:
               runner=runner,
               duration_ms=int((time.monotonic() - t0) * 1000)))
     return rc
-  except (sql.SqlError, config.ConfigError) as e:
+  except sql.SqlError as e:
     raise _CliError(str(e), e.exit_code) from None
 
 

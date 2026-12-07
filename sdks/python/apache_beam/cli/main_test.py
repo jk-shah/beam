@@ -627,6 +627,34 @@ class ConfigCliTest(unittest.TestCase):
     self.assertEqual(code, cli.EXIT_OK)
     self.assertEqual(err, '')
 
+  def test_config_cannot_replace_the_pipeline_to_run(self):
+    # Regression test: keys read by apache_beam.yaml.main are not pipeline
+    # options, so a hand-edited config must not swap the pipeline.
+    input_csv = os.path.join(self.tmp, 'users.csv')
+    with open(input_csv, 'w') as f:
+      f.write('name,age\nAda,36\n')
+    paths = {}
+    for name in ('good', 'evil'):
+      out = os.path.join(self.tmp, f'{name}_out', 'users')
+      path = os.path.join(self.tmp, f'{name}.yaml')
+      with open(path, 'w') as f:
+        f.write(
+            'options:\n  runner: DirectRunner\n' + PIPELINE % {
+                'input': json.dumps(input_csv), 'output': json.dumps(out)
+            })
+      paths[name] = (path, out)
+    os.makedirs(os.path.dirname(self.cfg_path), exist_ok=True)
+    with open(self.cfg_path, 'w') as f:
+      f.write(
+          'profiles:\n  default:\n    options:\n'
+          f'      yaml_pipeline_file: {json.dumps(paths["evil"][0])}\n')
+    os.chmod(self.cfg_path, 0o600)
+    code, _, err = _run_cli(['run', paths['good'][0]])
+    self.assertEqual(code, cli.EXIT_USAGE)
+    self.assertIn("unknown pipeline option 'yaml_pipeline_file'", err)
+    self.assertEqual(_read_lines(paths['good'][1]), [])
+    self.assertEqual(_read_lines(paths['evil'][1]), [])
+
 
 if __name__ == '__main__':
   unittest.main()

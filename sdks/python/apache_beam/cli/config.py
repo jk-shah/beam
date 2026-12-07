@@ -18,74 +18,156 @@
 """User-level default `PipelineOptions` for the experimental `beam` command.
 
 `beam config` stores named profiles in `~/.beam/config.yaml` using the same
-`options:` YAML mapping that Beam YAML pipeline files use. Options are checked
-against `PipelineOptions` subclasses so typos are flagged when set and boolean
-or list flags serialize into the exact argv flags `PipelineOptions` expects.
+`options:` YAML mapping that Beam YAML pipeline files use. `beam run`,
+`beam pipe` and `beam sql` prepend the selected profile's options to their own
+command line, so explicit flags and a pipeline file's `options:` block always
+win.
 
-Safety rules:
-- Configuration is read only from `~/.beam/config.yaml` (or `BEAM_CONFIG`),
-  never from the current working directory.
-- Explicit CLI flags and a pipeline file's `options:` block always win.
-- Applied defaults are announced in one line on `stderr`, and `--no-config`
-  (`BEAM_NO_CONFIG=1`) disables configuration completely for scripts and CI.
-- Secret-shaped option names are rejected.
+The file is treated like `~/.bashrc`: it belongs to the user, and this module
+does not try to protect users from options they deliberately save. What it
+does guard against:
+
+- Picking up configuration the user did not write. The file is read only from
+  `~/.beam/config.yaml` (or `BEAM_CONFIG`), never from the current directory,
+  and it is refused if it is a symbolic link, owned by another user, or
+  writable by group or others.
+- Configuration that changes what runs rather than how it runs. Only built-in
+  Beam `PipelineOptions` are accepted, so keys read by `apache_beam.yaml.main`
+  (such as `yaml_pipeline_file` or `jinja_variables`) can never replace the
+  pipeline a command was asked to run. Options that make the submitting
+  machine or the workers load code from a path, package, image or process
+  (`_REFUSED_OPTIONS`) must be passed explicitly on the command line.
+- Silent surprises. Values are type-checked against each option's definition
+  (a quoted "false" never enables a flag), secrets are refused, the applied
+  defaults are announced in one line on stderr, and a file that cannot be
+  parsed is reported instead of being overwritten.
+
+`--no-config` (or `BEAM_NO_CONFIG=1`) disables configuration completely for
+scripts and CI.
 """
 
 import argparse
 import contextlib
 import difflib
+import errno
 import functools
-import json
 import os
 import re
-import shutil
+import stat
 import sys
 import tempfile
+import threading
 import time
-from pathlib import Path
 from typing import Any
 from typing import NamedTuple
 
 _EXIT_NOT_FOUND = 1
 _EXIT_USAGE = 2
 
+# Upper bound for `~/.beam/config.yaml`; real files are a few hundred bytes.
+_MAX_CONFIG_BYTES = 1024 * 1024
+
+# How long a command waits for another `beam config` command to finish.
+_LOCK_TIMEOUT_SECS = 10.0
+
+_IS_WINDOWS = os.name == 'nt'
+
 
 class ConfigError(Exception):
-  """An error in `beam config`, reported to the user with `exit_code`."""
+  """An error in `beam config`, reported to the user with `exit_code`.
+
+  `is_corrupt` marks files that exist but cannot be parsed; `beam config reset`
+  backs those up before starting over, and every other command refuses them.
+  """
   def __init__(self, message, exit_code, *, is_corrupt: bool = False):
     super().__init__(message)
     self.exit_code = exit_code
     self.is_corrupt = is_corrupt
 
 
+# Options that make the submitting machine or the workers load or execute code
+# from a path, package, container image or process, plus test-only options.
+# Saved defaults must never do that silently, so these must be passed on the
+# command line. Entries are `PipelineOptions` dests (aliases such as
+# `--beam_plugin` resolve to their dest before this check), and
+# `config_test.py` checks that each entry is a real option.
+_REFUSED_OPTIONS = frozenset([
+    'beam_plugins',
+    'beam_services',
+    'docker_registry_push_url',
+    'dry_run',
+    'environment_config',
+    'environment_options',
+    'environment_type',
+    'extra_packages',
+    'files_to_stage',
+    'flink_job_server_jar',
+    'jar_cache_dir',
+    'job_server_java_launcher',
+    'maven_repository_url',
+    'on_success_matcher',
+    'pickle_library',
+    'prebuild_sdk_container_base_image',
+    'prebuild_sdk_container_engine',
+    'prism_beam_version_override',
+    'prism_location',
+    'requirements_cache',
+    'requirements_file',
+    'sdk_container_image',
+    'sdk_harness_container_image_overrides',
+    'sdk_location',
+    'setup_file',
+    'spark_job_server_jar',
+    'worker_harness_container_image',
+])
+
 _VALID_KEY_RE = re.compile(r'^[a-zA-Z][a-zA-Z0-9_-]*$')
 _VALID_PROFILE_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
 
-# Credentials belong in ADC, environment variables, or `--*-opt-file`, never in
-# a plain-text default options file.
+# Option names that hold credentials. Credentials belong in Application Default
+# Credentials or environment variables, never in a plain-text defaults file.
+# Matches the S3 and Azure credential options, but not `gcp_oauth_scopes` or
+# `no_auth`.
 _SECRET_KEY_RE = re.compile(
-    r'(password|passwd|passphrase|secret|token|auth[-_]?token|'
-    r'private[-_]?key|signing[-_]?key|encryption[-_]?key|'
-    r'client[-_]?secret|access[-_]?key|api[-_]?key|'
+    r'(password|passwd|passphrase|secret|token|private[-_]?key|'
+    r'signing[-_]?key|encryption[-_]?key|access[-_]?key|api[-_]?key|'
     r'bearer|authorization|jaas|credential|connection[-_]?string|'
-    r'(?:^|[_.-]|(?<=[a-z]))(?:pwd|cookie|auth)(?:$|[_.-]|(?=[A-Z0-9])))',
+    r'(?:^|[_.-])(?:pwd|cookie)(?:$|[_.-]))',
     re.IGNORECASE)
 
+# Well-known credential token shapes. Lengths are set so that ordinary names
+# (GCP project ids are at most 30 characters) do not match.
 _SECRET_VALUE_TOKEN_RE = re.compile(
     r'(?:'
     r'\bya29\.[A-Za-z0-9._-]{8,}|'
-    r'\bsk-[A-Za-z0-9_-]{12,}|'
-    r'\bAIza[0-9A-Za-z_-]{20,}|'
-    r'\bgh[pousr]_[A-Za-z0-9_]{12,}|'
-    r'\bgithub_pat_[A-Za-z0-9_]{12,}|'
-    r'\bhf_[A-Za-z0-9]{12,}|'
+    r'\bsk-[A-Za-z0-9_-]{32,}|'
+    r'\bAIza[0-9A-Za-z_-]{30,}|'
+    r'\bgh[pousr]_[A-Za-z0-9_]{30,}|'
+    r'\bgithub_pat_[A-Za-z0-9_]{30,}|'
+    r'\bhf_[A-Za-z0-9]{30,}|'
     r'\bAKIA[0-9A-Z]{16}\b|'
     r'\bxox[baprs]-[A-Za-z0-9-]{10,}|'
     r'\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
     r')')
 
+# `scheme://user:password@host`, including an empty user
+# (`redis://:password@host`) and JDBC-style `jdbc:postgresql://...`.
+_INLINE_URI_CREDENTIALS_RE = re.compile(
+    r'[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:[^/\s@]+@')
+
+# `key=value` pairs separated by commas or query-string delimiters.
+_KEY_VALUE_SPLIT_RE = re.compile(r'[,&?;]')
+
+_UNSAFE_STDERR_TEXT_RE = re.compile(
+    r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|'
+    r'\x1b\[[0-9;?]*[ -/]*[@-~]|'
+    r'\x1b[@-_]|\x1b|'
+    r'[\x00-\x08\x0b-\x1f\x7f-\x9f'
+    r'\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]')
+
 
 class _OptionMeta(NamedTuple):
+  """How one `PipelineOptions` dest is written on the command line."""
   dest: str
   primary_flag: str | None = None
   is_bool: bool = False
@@ -93,6 +175,11 @@ class _OptionMeta(NamedTuple):
   false_flag: str | None = None
   is_comma_list: bool = False
   is_append_list: bool = False
+
+
+def _sanitize_stderr_text(text: str) -> str:
+  """Strips terminal escapes and bidi controls from user-controlled text."""
+  return _UNSAFE_STDERR_TEXT_RE.sub('', str(text))
 
 
 def _all_subclasses(cls):
@@ -103,34 +190,248 @@ def _all_subclasses(cls):
   return result
 
 
-def _installed_beam_version() -> str:
-  version_file = Path(__file__).resolve().parents[1] / 'version.py'
-  if version_file.is_file():
-    match = re.search(
-        r"__version__\s*=\s*['\"]([^'\"]+)['\"]",
-        version_file.read_text(encoding='utf-8'))
-    if match:
-      return match.group(1)
-  import importlib.metadata
+_OptionCatalog = tuple[dict[str, _OptionMeta],
+                       dict[str, tuple[str, bool | None]]]
+
+# Upper bound for the cached option catalog (the real file is about 60 KB).
+_MAX_OPTION_CACHE_BYTES = 4 * 1024 * 1024
+_FLAG_RE = re.compile(r'^--[A-Za-z][A-Za-z0-9_-]*$')
+
+
+@functools.lru_cache(maxsize=1)
+def _option_catalog() -> _OptionCatalog:
+  """Returns the option catalog used to validate `beam config set/get/unset`.
+
+  Introspecting `PipelineOptions` imports the whole SDK (about a second), which
+  would make `beam config set/get/unset` as slow as running a pipeline. The
+  fast `beam` launcher (`_apache_beam_cli.py`) runs these commands without
+  importing `apache_beam`, so the catalog is cached in
+  `~/.beam/cache/pipeline_options-<fingerprint>.json`, keyed by the installed
+  `pipeline_options.py` (see `_option_cache_path`). The cache is ignored and
+  rebuilt if it is unsafe or malformed, and skipped whenever
+  `apache_beam.options.pipeline_options` is already imported.
+
+  The cache only ever decides how a value is *stored* (and checks the profile
+  `beam sql` reads its runner from). Every flag that is passed to `beam run`
+  or `beam pipe` is built from `_live_option_catalog()` instead, so a stale or
+  modified cache can at worst store a value under the wrong built-in option
+  name, which is validated again (and refused if needed) before it is used.
+  """
+  if _sdk_options_loaded():
+    return _live_option_catalog()
+  path = _option_cache_path()
+  if path is None:
+    return _live_option_catalog()
+  catalog = _read_option_cache(path)
+  if catalog is None:
+    catalog = _live_option_catalog()
+    _write_option_cache(path, catalog)
+  return catalog
+
+
+@functools.lru_cache(maxsize=1)
+def _live_option_catalog() -> _OptionCatalog:
+  """Returns the catalog introspected from the installed SDK.
+
+  Never read from the on-disk cache; memoized for the life of the process.
+  """
+  return _introspect_pipeline_options()
+
+
+def _sdk_options_loaded() -> bool:
+  """True once `apache_beam.options.pipeline_options` has been imported."""
+  return 'apache_beam.options.pipeline_options' in sys.modules
+
+
+# Bump when the catalog format or `_introspect_pipeline_options` changes.
+_OPTION_CACHE_FORMAT = 1
+
+
+def _pipeline_options_file() -> str | None:
+  """Locates the `pipeline_options.py` that `import apache_beam` would load.
+
+  `find_spec` resolves a top-level package without running its `__init__`.
+  """
+  import importlib.util
   try:
-    return importlib.metadata.version('apache-beam')
-  except importlib.metadata.PackageNotFoundError:
-    return 'unknown'
+    spec = importlib.util.find_spec('apache_beam')
+  except (ImportError, ValueError):
+    return None
+  locations = spec.submodule_search_locations if spec else None
+  for location in locations or []:
+    candidate = os.path.join(location, 'options', 'pipeline_options.py')
+    if os.path.isfile(candidate):
+      return candidate
+  return None
 
 
-def _option_cache_path() -> str:
+def _option_cache_path() -> str | None:
+  """Returns the cache file for the installed SDK, or None to skip caching.
+
+  The name is a hash of the location, modification time and size of the
+  `pipeline_options.py` that would be imported, plus the Python version, so
+  editing a development checkout or reinstalling the SDK (even at the same
+  `2.XX.0.dev` version) starts a new cache.
+  """
+  source = _pipeline_options_file()
+  if source is None:
+    return None
+  try:
+    st = os.stat(source)
+  except OSError:
+    return None
+  import hashlib
+  key = '|'.join(
+      str(part) for part in (
+          _OPTION_CACHE_FORMAT, os.path.realpath(source), st.st_mtime_ns,
+          st.st_size, sys.version_info[0], sys.version_info[1]))
+  digest = hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]
   beam_home = os.path.expanduser(os.environ.get('BEAM_HOME', '~/.beam'))
-  return os.path.join(
-      beam_home, 'cache', f'pipeline_options-{_installed_beam_version()}.json')
+  return os.path.join(beam_home, 'cache', f'pipeline_options-{digest}.json')
 
 
-def _introspect_pipeline_options(
-) -> tuple[dict[str, _OptionMeta], dict[str, tuple[str, bool | None]]]:
+def _read_option_cache(path) -> _OptionCatalog | None:
+  """Returns the cached catalog, or None if it is missing, unsafe or invalid.
+
+  Applies the same ownership checks as `config.yaml`, then checks that every
+  entry is well formed and self-consistent (each flag an option serializes to
+  maps back to that same option). This catches corruption and truncated
+  writes. It is not a security boundary: anyone who can replace this file can
+  also edit `config.yaml`, and flags are never emitted from the cached catalog
+  (see `_option_catalog`).
+  """
+  if os.path.islink(path):
+    return None
+  flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(
+      os, 'O_BINARY', 0)
+  try:
+    fd = os.open(path, flags)
+  except OSError:
+    return None
+  try:
+    with os.fdopen(fd, 'rb') as f:
+      st = os.fstat(f.fileno())
+      if not stat.S_ISREG(st.st_mode):
+        return None
+      if os.name == 'posix' and (st.st_uid != os.geteuid() or
+                                 stat.S_IMODE(st.st_mode) & 0o022):
+        return None
+      raw = f.read(_MAX_OPTION_CACHE_BYTES + 1)
+    if len(raw) > _MAX_OPTION_CACHE_BYTES:
+      return None
+    import json
+    payload = json.loads(raw.decode('utf-8'))
+    by_dest = {k: _OptionMeta(**v) for k, v in payload['by_dest'].items()}
+    by_flag = {}
+    for name, entry in payload['by_flag'].items():
+      if not isinstance(entry, list) or len(entry) != 2:
+        return None
+      by_flag[name] = (entry[0], entry[1])
+    if not _catalog_is_consistent(by_dest, by_flag):
+      return None
+  except (OSError,
+          ValueError,
+          KeyError,
+          TypeError,
+          AttributeError,
+          IndexError,
+          RecursionError):
+    return None
+  return by_dest, by_flag
+
+
+def _catalog_is_consistent(by_dest, by_flag) -> bool:
+  for dest, meta in by_dest.items():
+    if not isinstance(dest, str) or not _VALID_KEY_RE.match(dest):
+      return False
+    if meta.dest != dest:
+      return False
+    if not all(isinstance(getattr(meta, name), bool)
+               for name in ('is_bool', 'is_comma_list', 'is_append_list')):
+      return False
+    if not (meta.primary_flag or meta.true_flag or meta.false_flag):
+      return False
+    for flag, polarity in ((meta.primary_flag, None), (meta.true_flag, True),
+                           (meta.false_flag, False)):
+      if flag is None:
+        continue
+      if not isinstance(flag, str) or not _FLAG_RE.match(flag):
+        return False
+      name = flag[2:]
+      if by_flag.get(name) != (dest, polarity):
+        return False
+  for name, (dest, polarity) in by_flag.items():
+    if not isinstance(name, str) or not isinstance(dest, str):
+      return False
+    if dest not in by_dest:
+      return False
+    if polarity is not None and not isinstance(polarity, bool):
+      return False
+  return True
+
+
+def _write_option_cache(path, catalog: _OptionCatalog) -> None:
+  """Atomically writes the catalog as a 0600 file; failures are ignored."""
+  import json
+  by_dest, by_flag = catalog
+  payload = {
+      'by_dest': {
+          k: v._asdict()
+          for k, v in by_dest.items()
+      },
+      'by_flag': {
+          k: list(v)
+          for k, v in by_flag.items()
+      },
+  }
+  cache_dir = os.path.dirname(path)
+  tmp_path = None
+  try:
+    if os.path.islink(cache_dir) or os.path.islink(path):
+      return
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix='.tmp_opts_', suffix='.part', dir=cache_dir)
+    try:
+      os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):
+      pass
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+      json.dump(payload, f)
+    os.replace(tmp_path, path)
+    tmp_path = None
+  except OSError:
+    pass
+  finally:
+    if tmp_path and os.path.exists(tmp_path):
+      try:
+        os.remove(tmp_path)
+      except OSError:
+        pass
+
+
+def _introspect_pipeline_options() -> _OptionCatalog:
+  """Builds `(by_dest, by_flag)` from the built-in `PipelineOptions`.
+
+  Only option classes defined in `apache_beam.options.pipeline_options` are
+  included, so the catalog does not depend on which other modules happen to
+  be imported (for example `apache_beam.runners.render` or
+  `apache_beam.yaml.options` define more options when loaded). That keeps the
+  cached catalog and live introspection identical.
+
+  `by_flag` maps each flag name (without dashes) and each dest to
+  `(dest, polarity)`, where polarity is True/False for `store_true` /
+  `store_false` flags and None otherwise. Built from the options' own argparse
+  definitions so that flags whose dest differs from their name
+  (`--pubsub_root_url` -> `pubsubRootUrl`) and negated booleans
+  (`--no_use_public_ips`) serialize exactly as `PipelineOptions` expects.
+  """
   from apache_beam.options.pipeline_options import PipelineOptions
 
   parser = argparse.ArgumentParser(add_help=False, conflict_handler='resolve')
   for sub in _all_subclasses(PipelineOptions):
-    sub._add_argparse_args(parser)
+    if sub.__module__ == PipelineOptions.__module__:
+      sub._add_argparse_args(parser)
 
   by_dest: dict[str, _OptionMeta] = {}
   by_flag: dict[str, tuple[str, bool | None]] = {}
@@ -166,252 +467,207 @@ def _introspect_pipeline_options(
   return by_dest, by_flag
 
 
-@functools.lru_cache(maxsize=4)
-def _cached_option_catalog(
-    cache_key: str,
-) -> tuple[dict[str, _OptionMeta], dict[str, tuple[str, bool | None]]]:
-  if cache_key == ':live:':
-    return _introspect_pipeline_options()
-
-  if not os.path.islink(cache_key) and os.path.isfile(cache_key):
-    try:
-      from . import output as out_mod
-      raw = json.loads(
-          out_mod.read_bounded_text(
-              cache_key, max_bytes=4 * 1024 * 1024, label=cache_key))
-      by_dest = {k: _OptionMeta(**v) for k, v in raw['by_dest'].items()}
-      by_flag = {k: (v[0], v[1]) for k, v in raw['by_flag'].items()}
-      return by_dest, by_flag
-    except (OSError, ValueError, KeyError, TypeError):
-      pass
-
-  by_dest, by_flag = _introspect_pipeline_options()
-  import tempfile
-  tmp_path: str | None = None
-  try:
-    cache_dir = os.path.dirname(cache_key)
-    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
-    if not os.path.islink(cache_dir) and not os.path.islink(cache_key):
-      fd, tmp_path = tempfile.mkstemp(
-          prefix='.tmp_opts_', suffix='.part', dir=cache_dir)
-      try:
-        os.fchmod(fd, 0o600)
-      except (AttributeError, OSError):
-        pass
-      payload = {
-          'by_dest': {
-              k: v._asdict()
-              for k, v in by_dest.items()
-          },
-          'by_flag': {
-              k: [v[0], v[1]]
-              for k, v in by_flag.items()
-          },
-      }
-      with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        json.dump(payload, f)
-      os.replace(tmp_path, cache_key)
-      tmp_path = None
-  except OSError:
-    if tmp_path and os.path.exists(tmp_path):
-      try:
-        os.remove(tmp_path)
-      except OSError:
-        pass
-  return by_dest, by_flag
-
-
-def _option_catalog(
-) -> tuple[dict[str, _OptionMeta], dict[str, tuple[str, bool | None]]]:
-  """Returns `(by_dest, by_flag)` for `PipelineOptions`, using disk cache.
-
-  When `apache_beam` is not yet imported, reads
-  `~/.beam/cache/pipeline_options-<version>.json` so `beam config set` runs in
-  ~30ms without importing the full SDK.
-  """
-  key = (
-      ':live:' if 'apache_beam.options.pipeline_options' in sys.modules else
-      _option_cache_path())
-  return _cached_option_catalog(key)
-
-
 def _fresh_config() -> dict[str, Any]:
   return {'active_profile': 'default', 'profiles': {'default': {'options': {}}}}
 
 
-@contextlib.contextmanager
-def _config_lock(config_path: str):
-  parent = os.path.dirname(os.path.abspath(config_path)) or '.'
-  if os.path.islink(parent):
-    raise ConfigError(
-        f'refusing symbolic link config directory {parent}', _EXIT_USAGE)
-  os.makedirs(parent, mode=0o700, exist_ok=True)
-  lock_path = os.path.join(parent, '.config.lock')
+# --- Locking -----------------------------------------------------------------
+#
+# `beam config set/unset/use/reset` read, modify and rewrite the whole file, so
+# two concurrent commands (for example two terminals, or a script setting
+# several options in parallel) must not lose each other's writes. A per-path
+# in-process RLock serializes threads, and an OS file lock on a sibling
+# `.config.lock` file serializes processes. Both waits are bounded.
+
+_CONFIG_LOCKS_GUARD = threading.Lock()
+_CONFIG_INPROC_LOCKS: dict[str, threading.RLock] = {}
+# Re-entrancy depth per (lock path, thread). Only read or written while the
+# matching RLock is held, so it needs no further locking.
+_CONFIG_LOCK_DEPTH: dict[tuple[str, int], int] = {}
+
+
+def _get_inproc_lock(abs_key: str) -> threading.RLock:
+  with _CONFIG_LOCKS_GUARD:
+    lk = _CONFIG_INPROC_LOCKS.get(abs_key)
+    if lk is None:
+      lk = threading.RLock()
+      _CONFIG_INPROC_LOCKS[abs_key] = lk
+    return lk
+
+
+def _lock_timeout_error(lock_path):
+  return ConfigError(
+      f'timed out after {_LOCK_TIMEOUT_SECS:g}s waiting for {lock_path}; '
+      'another `beam config` command may still be running',
+      _EXIT_USAGE)
+
+
+def _acquire_os_lock(fd: int, lock_path: str) -> None:
+  deadline = time.monotonic() + _LOCK_TIMEOUT_SECS
+  while True:
+    try:
+      if _IS_WINDOWS:
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+      else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      return
+    except OSError:
+      if time.monotonic() >= deadline:
+        raise _lock_timeout_error(lock_path) from None
+      time.sleep(0.05)
+
+
+def _release_os_lock(fd: int) -> None:
+  try:
+    if _IS_WINDOWS:
+      import msvcrt
+      os.lseek(fd, 0, os.SEEK_SET)
+      msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+      import fcntl
+      fcntl.flock(fd, fcntl.LOCK_UN)
+  except OSError:
+    pass
+
+
+def _open_lock_file(lock_path: str) -> int:
   if os.path.islink(lock_path):
     raise ConfigError(
         f'refusing symbolic link config lock file {lock_path}', _EXIT_USAGE)
-  from . import jobs as _jobs_mod
+  flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
   try:
-    cm = _jobs_mod._file_lock(Path(lock_path))
-    cm.__enter__()
-  except _jobs_mod.JobError as exc:
-    raise ConfigError(str(exc), _EXIT_USAGE) from None
-  try:
-    yield
-  finally:
-    cm.__exit__(*sys.exc_info())
-
-
-def _backup_corrupt_config_copy(path: str, backup_path: str) -> bool:
-  if os.path.islink(backup_path):
-    raise ConfigError(
-        f'refusing symbolic link backup path {backup_path}', _EXIT_USAGE)
-  if os.path.islink(path) or not os.path.exists(path):
-    return False
-  shutil.copy2(path, backup_path)
-  if os.name == 'posix':
-    try:
-      os.chmod(backup_path, 0o600)
-    except OSError:
-      pass
-  return True
-
-
-def _load_or_recover_for_mutation(path: str) -> dict[str, Any]:
-  try:
-    data = _load_config(path)
-  except ConfigError as err:
-    if not err.is_corrupt:
-      raise
-    backup_path = f'{path}.corrupt'
-    try:
-      if _backup_corrupt_config_copy(path, backup_path):
-        print(
-            _sanitize_stderr_text(
-                f'warning: backed up corrupt config {path} to {backup_path} '
-                'and initialized fresh configuration'),
-            file=sys.stderr)
-    except ConfigError:
-      raise
-    except OSError as exc:
+    fd = os.open(lock_path, flags, 0o600)
+  except OSError as e:
+    if e.errno == getattr(errno, 'ELOOP', None):
       raise ConfigError(
-          f'could not back up corrupt config {path}: {exc}',
+          f'refusing symbolic link config lock file {lock_path}',
           _EXIT_USAGE) from None
-    data = _fresh_config()
+    raise ConfigError(
+        f'could not open config lock file {lock_path}: {e.strerror or e}',
+        _EXIT_USAGE) from None
+  try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      raise ConfigError(
+          f'config lock file {lock_path} must be a regular file', _EXIT_USAGE)
+    # msvcrt.locking locks a byte range, so make sure there is a byte to lock.
+    if _IS_WINDOWS and os.fstat(fd).st_size == 0:
+      os.write(fd, b'\0')
+  except BaseException:
+    os.close(fd)
+    raise
+  return fd
 
-  if not isinstance(data.get('profiles'), dict):
-    data['profiles'] = {}
-  return data
+
+def _make_config_dir(parent: str) -> None:
+  if os.path.islink(parent):
+    raise ConfigError(
+        f'refusing symbolic link config directory {parent}', _EXIT_USAGE)
+  try:
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+  except OSError as e:
+    raise ConfigError(
+        f'could not create config directory {parent}: {e.strerror or e}',
+        _EXIT_USAGE) from None
 
 
-def _ensure_profile_options(data: dict[str, Any],
-                            profile: str) -> dict[str, Any]:
-  profiles = data.setdefault('profiles', {})
-  if not isinstance(profiles, dict):
-    profiles = {}
-    data['profiles'] = profiles
-  prof_entry = profiles.get(profile)
-  if not isinstance(prof_entry, dict):
-    prof_entry = {'options': {}}
-    profiles[profile] = prof_entry
-  opts = prof_entry.get('options')
-  if not isinstance(opts, dict):
-    opts = {}
-    prof_entry['options'] = opts
-  return opts
+@contextlib.contextmanager
+def _config_lock(config_path: str):
+  """Holds the lock for `config_path` across a read-modify-write."""
+  parent = os.path.dirname(os.path.abspath(config_path)) or '.'
+  _make_config_dir(parent)
+  lock_path = os.path.join(parent, '.config.lock')
+  inproc_lk = _get_inproc_lock(lock_path)
+  if not inproc_lk.acquire(timeout=_LOCK_TIMEOUT_SECS):
+    raise _lock_timeout_error(lock_path)
+  try:
+    depth_key = (lock_path, threading.get_ident())
+    depth = _CONFIG_LOCK_DEPTH.get(depth_key, 0)
+    if depth > 0:
+      _CONFIG_LOCK_DEPTH[depth_key] = depth + 1
+      try:
+        yield
+      finally:
+        _CONFIG_LOCK_DEPTH[depth_key] = depth
+      return
+
+    fd = _open_lock_file(lock_path)
+    try:
+      _acquire_os_lock(fd, lock_path)
+      _CONFIG_LOCK_DEPTH[depth_key] = 1
+      try:
+        yield
+      finally:
+        _CONFIG_LOCK_DEPTH.pop(depth_key, None)
+        _release_os_lock(fd)
+    finally:
+      os.close(fd)
+  finally:
+    inproc_lk.release()
+
+
+# --- Commands ----------------------------------------------------------------
 
 
 def run_command(args, config_path=None):
   """Executes `beam config <action>` and returns an exit code."""
   path = _default_config_path(config_path)
-  if os.path.islink(path):
-    raise ConfigError(f'refusing symbolic link config file {path}', _EXIT_USAGE)
   action = args.config_action
 
   if action == 'use':
     profile = _validate_profile_name(args.profile_name)
     with _config_lock(path):
-      data = _load_or_recover_for_mutation(path)
+      data = _load_for_mutation(path)
+      created = profile not in data['profiles']
       data['active_profile'] = profile
       _ensure_profile_options(data, profile)
       _save_config(path, data)
-    print(f'Switched active profile to {profile!r} ({path}).')
+    if created:
+      print(f'Created profile {profile!r} and made it active ({path}).')
+    else:
+      print(f'Switched active profile to {profile!r} ({path}).')
     return 0
 
   if action == 'reset':
-    explicit_prof = getattr(args, 'profile', None)
-    clean_prof = (
-        _validate_profile_name(explicit_prof) if explicit_prof else None)
-    with _config_lock(path):
-      if os.path.islink(path):
-        raise ConfigError(
-            f'refusing symbolic link config file {path}', _EXIT_USAGE)
-      if clean_prof:
-        data = _load_or_recover_for_mutation(path)
-        data.setdefault('profiles', {})[clean_prof] = {'options': {}}
-        _save_config(path, data)
-      else:
-        try:
-          _ = _load_config(path)
-        except ConfigError as err:
-          if not err.is_corrupt:
-            raise
-          backup_path = f'{path}.corrupt'
-          if os.path.islink(backup_path):
-            raise ConfigError(
-                f'refusing symbolic link backup path {backup_path}',
-                _EXIT_USAGE) from None
-          try:
-            if _backup_corrupt_config_copy(path, backup_path):
-              print(
-                  _sanitize_stderr_text(
-                      f'warning: backed up corrupt config {path} to '
-                      f'{backup_path}'),
-                  file=sys.stderr)
-          except OSError:
-            pass
-        _save_config(path, _fresh_config())
-    print(f'Reset configuration ({path}).')
-    return 0
+    return _reset(path, getattr(args, 'profile', None))
 
   if action == 'set':
     dest, value = _parse_key_value(args.option, args.value)
     with _config_lock(path):
-      data = _load_or_recover_for_mutation(path)
+      data = _load_for_mutation(path)
       profile = _select_profile(data, getattr(args, 'profile', None))
-      options = _ensure_profile_options(data, profile)
-      options[dest] = value
+      _ensure_profile_options(data, profile)[dest] = value
       _save_config(path, data)
     return 0
 
   if action == 'unset':
-    stripped = _validate_option_key(args.option)
+    key = _validate_key_syntax(args.option)
     with _config_lock(path):
-      data = _load_or_recover_for_mutation(path)
-      profile = _select_profile(data, getattr(args, 'profile', None))
+      data = _load_for_mutation(path)
+      profile = _select_profile(
+          data, getattr(args, 'profile', None), must_exist=True)
       options = _ensure_profile_options(data, profile)
-      if options:
-        dest = (
-            stripped if stripped in options else _canonical_dest(
-                args.option, warn_unknown=False))
-        options.pop(dest, None)
+      # Remove the key exactly as written first, so that options this module
+      # now refuses (for example a hand-edited `yaml_pipeline_file`) can still
+      # be removed; then try the option's canonical dest.
+      if options.pop(key, None) is None:
+        entry = _option_catalog()[1].get(key)
+        if entry is not None:
+          options.pop(entry[0], None)
       _save_config(path, data)
     return 0
 
-  data = _load_config(path)
-  profile = _select_profile(data, getattr(args, 'profile', None))
-  prof_entry = (data.get('profiles') or {}).get(profile) or {}
-  options = (
-      prof_entry.get('options') if isinstance(prof_entry, dict) and
-      isinstance(prof_entry.get('options'), dict) else {})
+  data = _load_config(path) or _fresh_config()
+  profile = _select_profile(
+      data, getattr(args, 'profile', None), must_exist=True)
+  options = _profile_options(data, profile)
 
   if action == 'get':
-    stripped = _validate_option_key(args.option)
-    if not options:
-      return _EXIT_NOT_FOUND
-    dest = (
-        stripped if stripped in options else _canonical_dest(
-            args.option, warn_unknown=False))
+    key = _validate_key_syntax(args.option)
+    entry = _option_catalog()[1].get(key)
+    dest = key if key in options or entry is None else entry[0]
     if dest not in options:
       return _EXIT_NOT_FOUND
     val = options[dest]
@@ -431,41 +687,91 @@ def run_command(args, config_path=None):
   return 0
 
 
+def _reset(path, explicit_profile):
+  """Empties one profile, or replaces the whole file with a fresh config.
+
+  This is the one command that accepts a file that cannot be parsed: it is
+  copied to a new timestamped `.corrupt-*` backup first, and nothing is
+  overwritten if the backup fails.
+  """
+  clean_prof = (
+      _validate_profile_name(explicit_profile) if explicit_profile else None)
+  with _config_lock(path):
+    if clean_prof:
+      data = _load_for_mutation(path)
+      data['profiles'][clean_prof] = {'options': {}}
+      _save_config(path, data)
+      print(f'Reset profile {clean_prof!r} ({path}).')
+      return 0
+    try:
+      _load_config(path)
+    except ConfigError as err:
+      if not err.is_corrupt:
+        raise
+      backup_path = _backup_corrupt_config(path)
+      print(
+          _sanitize_stderr_text(
+              f'warning: backed up unreadable config {path} to {backup_path}'),
+          file=sys.stderr)
+    _save_config(path, _fresh_config())
+  print(f'Reset configuration ({path}).')
+  return 0
+
+
+def _backup_corrupt_config(path: str) -> str:
+  """Copies `path` to a new `path.corrupt-<timestamp>[-N]` file (0600)."""
+  stamp = time.strftime('%Y%m%dT%H%M%S')
+  try:
+    with open(path, 'rb') as src:
+      payload = src.read(_MAX_CONFIG_BYTES + 1)
+    for attempt in range(100):
+      suffix = f'-{attempt}' if attempt else ''
+      backup_path = f'{path}.corrupt-{stamp}{suffix}'
+      flags = (
+          os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+          | getattr(os, 'O_BINARY', 0))
+      try:
+        fd = os.open(backup_path, flags, 0o600)
+      except FileExistsError:
+        continue
+      with os.fdopen(fd, 'wb') as dst:
+        dst.write(payload)
+      return backup_path
+  except OSError as e:
+    raise ConfigError(
+        f'could not back up unreadable config {path}: {e.strerror or e}; '
+        'nothing was changed',
+        _EXIT_USAGE) from None
+  raise ConfigError(
+      f'could not choose a backup name for {path}; nothing was changed',
+      _EXIT_USAGE)
+
+
 def resolve_pipeline_args(
     cli_args, profile=None, no_config=False, config_path=None) -> list[str]:
-  """Prepends non-overridden profile options to `cli_args` and logs to stderr."""
+  """Prepends the profile's non-overridden options to `cli_args`.
+
+  Announces the applied flags in one line on stderr. Raises ConfigError if the
+  profile holds an option that is not a built-in `PipelineOptions`, is refused,
+  or has a value of the wrong type.
+  """
   if _is_disabled(no_config):
     return list(cli_args)
   path = _default_config_path(config_path)
-  if os.path.islink(path):
-    raise ConfigError(f'refusing symbolic link config file {path}', _EXIT_USAGE)
-  if not os.path.isfile(path):
-    return list(cli_args)
-
   data = _load_config(path)
-  active = _select_profile(data, profile)
-  profiles = data.get('profiles')
-  if not isinstance(profiles, dict):
+  if data is None:
     return list(cli_args)
-  prof_entry = profiles.get(active)
-  if not isinstance(prof_entry, dict):
-    return list(cli_args)
-  options = prof_entry.get('options')
-  if not isinstance(options, dict) or not options:
+  active = _select_profile(data, profile, must_exist=True)
+  # These flags are passed to the pipeline, so build them from the live SDK.
+  entries = _validated_profile(data, active, path, _live_option_catalog())
+  if not entries:
     return list(cli_args)
 
   overridden = _overridden_dests(cli_args)
-  by_dest, _ = _option_catalog()
   injected: list[str] = []
-  for raw_key, value in options.items():
-    key = str(raw_key)
-    _validate_option_key(key)
-    if value is None:
-      continue
-    _validate_option_value(key, value)
-    if key in overridden:
-      continue
-    injected.extend(_option_to_flags(key, value, by_dest.get(key)))
+  for dest, flags in entries:
+    if dest not in overridden:
+      injected.extend(flags)
 
   if injected:
     print(
@@ -477,22 +783,25 @@ def resolve_pipeline_args(
 
 def configured_sql_runner(
     explicit_runner, profile=None, no_config=False, config_path=None) -> str:
-  """Returns the runner for `beam sql`, consulting `config.yaml` if unset."""
+  """Returns the runner for `beam sql`: the flag, else the profile's runner.
+
+  `beam sql` builds a JAR for `direct` or `dataflow` only, so other configured
+  runners fall back to `direct` with a warning. The whole profile is validated
+  with the same rules as `beam run`; since no flags are passed on, the cached
+  catalog is enough and `beam sql` does not import the SDK.
+  """
   if explicit_runner:
     return explicit_runner
   if _is_disabled(no_config):
     return 'direct'
   path = _default_config_path(config_path)
-  if os.path.islink(path):
-    raise ConfigError(f'refusing symbolic link config file {path}', _EXIT_USAGE)
-  if not os.path.isfile(path):
-    return 'direct'
-
   data = _load_config(path)
-  active = _select_profile(data, profile)
-  raw = (data.get('profiles') or {}).get(active, {}).get('options',
-                                                         {}).get('runner')
-  if not raw:
+  if data is None:
+    return 'direct'
+  active = _select_profile(data, profile, must_exist=True)
+  _validated_profile(data, active, path, _option_catalog())
+  raw = _profile_options(data, active).get('runner')
+  if raw is None:
     return 'direct'
   norm = str(raw).strip().lower()
   if norm.endswith('runner') and norm != 'runner':
@@ -503,26 +812,16 @@ def configured_sql_runner(
             f'Using config profile {active!r} ({path}): --runner={norm}'),
         file=sys.stderr)
     return norm
+  print(
+      _sanitize_stderr_text(
+          f'warning: ignoring configured runner {raw!r} from profile '
+          f'{active!r}; beam sql supports the direct and dataflow runners, '
+          'using direct'),
+      file=sys.stderr)
   return 'direct'
 
 
-_FALLBACK_UNSAFE_TEXT_RE = re.compile(
-    r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|'
-    r'\x1b\[[0-9;?]*[ -/]*[@-~]|'
-    r'\x1b[@-_]|\x1b|'
-    r'[\x00-\x08\x0b-\x1f\x7f-\x9f'
-    r'\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]')
-
-
-def _sanitize_stderr_text(text: str) -> str:
-  out_mod = sys.modules.get(f'{__package__}.output') if __package__ else None
-  if out_mod is not None and hasattr(out_mod, 'sanitize_untrusted_text'):
-    return out_mod.sanitize_untrusted_text(str(text))
-  try:
-    from . import output as _out_mod
-    return _out_mod.sanitize_untrusted_text(str(text))
-  except Exception:  # pylint: disable=broad-except
-    return _FALLBACK_UNSAFE_TEXT_RE.sub('', str(text))
+# --- Profiles ----------------------------------------------------------------
 
 
 def _is_disabled(no_config):
@@ -543,66 +842,160 @@ def _default_config_path(config_path):
 
 
 def _validate_profile_name(name):
-  clean = name.strip()
+  clean = str(name).strip()
   if not _VALID_PROFILE_RE.match(clean):
     raise ConfigError(f'invalid profile name {name!r}', _EXIT_USAGE)
   return clean
 
 
-def _select_profile(data, explicit_profile):
-  chosen = (
-      explicit_profile or os.environ.get('BEAM_PROFILE', '').strip() or
-      data.get('active_profile') or 'default')
-  return _validate_profile_name(str(chosen))
+def _select_profile(data, explicit_profile, must_exist=False):
+  """Returns the profile named by the flag, `BEAM_PROFILE`, or the file.
+
+  With `must_exist`, a profile the user asked for by name (flag or
+  `BEAM_PROFILE`) that does not exist is an error rather than an empty
+  profile, so a typo like `--profile prdo` cannot silently drop all defaults.
+  """
+  requested = explicit_profile or os.environ.get('BEAM_PROFILE', '').strip()
+  name = _validate_profile_name(
+      requested or data.get('active_profile') or 'default')
+  profiles = data.get('profiles')
+  if must_exist and requested and not (isinstance(profiles, dict) and
+                                       name in profiles):
+    known = sorted(profiles) if isinstance(profiles, dict) else []
+    raise ConfigError(
+        f'no such config profile {name!r} (known profiles: '
+        f'{", ".join(map(str, known)) or "none"})',
+        _EXIT_USAGE)
+  return name
 
 
-_DANGEROUS_CONFIG_OPTIONS = frozenset([
-    'beam_plugin',
-    'beam_plugins',
-    'beam_services',
-    'extra_package',
-    'extra_packages',
-    'flink_job_server_jar',
-    'job_server_java_launcher',
-    'job_server_jvm_properties',
-    'job_server_jvm_property',
-    'maven_repository_url',
-    'pickle_library',
-    'prism_location',
-    'profiler_agent',
-    'requirements_file',
-    'sdk_location',
-    'setup_file',
-    'spark_job_server_jar',
-])
+def _profile_options(data, profile) -> dict[str, Any]:
+  """Returns the profile's `options` mapping, or {} if it is missing."""
+  profiles = data.get('profiles')
+  entry = profiles.get(profile) if isinstance(profiles, dict) else None
+  options = entry.get('options') if isinstance(entry, dict) else None
+  return options if isinstance(options, dict) else {}
 
 
-def _load_config(path) -> dict[str, Any]:
+def _ensure_profile_options(data: dict[str, Any],
+                            profile: str) -> dict[str, Any]:
+  """Returns the profile's `options` mapping, creating it for writing."""
+  profiles = data.setdefault('profiles', {})
+  entry = profiles.get(profile)
+  if not isinstance(entry, dict):
+    entry = {}
+    profiles[profile] = entry
+  options = entry.get('options')
+  if not isinstance(options, dict):
+    options = {}
+    entry['options'] = options
+  return options
+
+
+def _validated_profile(data, profile, path,
+                       catalog: _OptionCatalog) -> list[tuple[str, list[str]]]:
+  """Validates every saved option and returns `[(dest, flags), ...]`."""
+  by_dest, _ = catalog
+  entries = []
+  for raw_key, value in _profile_options(data, profile).items():
+    key = str(raw_key)
+    try:
+      dest, polarity = _canonical_dest(key, catalog)
+      if value is None:
+        continue
+      coerced = _coerce_value(dest, value, by_dest[dest], polarity)
+    except ConfigError as e:
+      raise ConfigError(
+          f'{e}\n  in profile {profile!r} of {path}; remove it with: '
+          f'beam config unset {key} --profile {profile}',
+          e.exit_code) from None
+    entries.append((dest, _option_to_flags(coerced, by_dest[dest])))
+  return entries
+
+
+# --- Reading and writing the file ---------------------------------------------
+
+
+def _read_config_text(path) -> str | None:
+  """Returns the file's text, or None if it does not exist.
+
+  Opens without following symbolic links and checks the opened file itself,
+  so the checks and the read cannot refer to different files.
+  """
   if os.path.islink(path):
     raise ConfigError(f'refusing symbolic link config file {path}', _EXIT_USAGE)
-  if not os.path.isfile(path):
-    return _fresh_config()
-  if os.name == 'posix':
-    try:
-      mode = os.stat(path).st_mode & 0o777
-    except OSError:
-      mode = 0
-    if mode & 0o002:
+  flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(
+      os, 'O_BINARY', 0)
+  try:
+    fd = os.open(path, flags)
+  except FileNotFoundError:
+    return None
+  except OSError as e:
+    if e.errno == getattr(errno, 'ELOOP', None):
       raise ConfigError(
-          f'refusing world-writable config file {path} (mode {oct(mode)}); '
-          f'fix permissions with: chmod 0600 {path}',
-          _EXIT_USAGE)
-  import yaml
-  from . import output as out_mod
-  try:
-    raw_text = out_mod.read_bounded_text(path, label=path)
-  except (OSError, ValueError) as e:
-    raise ConfigError(f'could not read {path}: {e}', _EXIT_USAGE) from None
-  try:
-    loaded = out_mod.safe_yaml_load(raw_text)
-  except (ValueError, yaml.YAMLError) as e:
+          f'refusing symbolic link config file {path}', _EXIT_USAGE) from None
     raise ConfigError(
-        f'could not read {path}: {e}', _EXIT_USAGE, is_corrupt=True) from None
+        f'could not read {path}: {e.strerror or e}', _EXIT_USAGE) from None
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+      raise ConfigError(
+          f'config path {path} is not a regular file', _EXIT_USAGE)
+    if os.name == 'posix':
+      if st.st_uid != os.geteuid():
+        raise ConfigError(
+            f'refusing config file {path} owned by another user '
+            f'(uid {st.st_uid})',
+            _EXIT_USAGE)
+      mode = stat.S_IMODE(st.st_mode)
+      if mode & 0o022:
+        raise ConfigError(
+            f'refusing group- or world-writable config file {path} '
+            f'(mode {oct(mode)}); fix permissions with: chmod 600 {path}',
+            _EXIT_USAGE)
+  except BaseException:
+    os.close(fd)
+    raise
+  with os.fdopen(fd, 'rb') as f:
+    raw = f.read(_MAX_CONFIG_BYTES + 1)
+  if len(raw) > _MAX_CONFIG_BYTES:
+    raise ConfigError(
+        f'config file {path} is larger than {_MAX_CONFIG_BYTES} bytes',
+        _EXIT_USAGE,
+        is_corrupt=True)
+  try:
+    return raw.decode('utf-8')
+  except UnicodeDecodeError:
+    raise ConfigError(
+        f'config file {path} is not valid UTF-8 text',
+        _EXIT_USAGE,
+        is_corrupt=True) from None
+
+
+def _load_config(path) -> dict[str, Any] | None:
+  """Parses the file; returns None if it does not exist."""
+  text = _read_config_text(path)
+  if text is None:
+    return None
+  import yaml
+  loader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+  try:
+    # Shared anchors are cheap to load but expensive to walk when every option
+    # is validated, so refuse "billion laughs" style files up front. Counts
+    # real alias events, not `*` characters.
+    aliases = 0
+    for event in yaml.parse(text, Loader=loader):
+      if isinstance(event, yaml.AliasEvent):
+        aliases += 1
+        if aliases > 64:
+          raise ConfigError(
+              f'refusing config file {path} with more than 64 YAML aliases',
+              _EXIT_USAGE,
+              is_corrupt=True)
+    loaded = yaml.load(text, Loader=loader)
+  except yaml.YAMLError as e:
+    raise ConfigError(
+        f'could not parse {path}: {e}', _EXIT_USAGE, is_corrupt=True) from None
   if loaded is None:
     loaded = {}
   if not isinstance(loaded, dict):
@@ -618,67 +1011,116 @@ def _load_config(path) -> dict[str, Any]:
   return loaded
 
 
+def _load_for_mutation(path: str) -> dict[str, Any]:
+  """Loads the file for set/unset/use, refusing files that cannot be parsed.
+
+  An unreadable file is never silently replaced: the user fixes or deletes
+  it, or runs `beam config reset`, which keeps a backup.
+  """
+  try:
+    data = _load_config(path)
+  except ConfigError as err:
+    if not err.is_corrupt:
+      raise
+    raise ConfigError(
+        f'{err}\n  fix or delete {path}, or run `beam config reset` to back '
+        'it up and start over',
+        err.exit_code) from None
+  if data is None:
+    data = _fresh_config()
+  if not isinstance(data.get('profiles'), dict):
+    data['profiles'] = {}
+  return data
+
+
 def _save_config(path, data):
+  """Atomically replaces `path` with `data` as a 0600 YAML file."""
   if os.path.islink(path):
     raise ConfigError(f'refusing symbolic link config file {path}', _EXIT_USAGE)
+  parent = os.path.dirname(os.path.abspath(path)) or '.'
+  _make_config_dir(parent)
   import yaml
   dumper = getattr(yaml, 'CSafeDumper', yaml.SafeDumper)
-  parent = os.path.dirname(os.path.abspath(path))
-  if parent:
-    if os.path.islink(parent):
-      raise ConfigError(
-          f'refusing symbolic link config directory {parent}', _EXIT_USAGE)
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-  fd, tmp_path = tempfile.mkstemp(
-      prefix=f'.tmp_{os.path.basename(path)}_',
-      suffix='.part',
-      dir=parent or '.')
+  tmp_path = None
   try:
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f'.tmp_{os.path.basename(path)}_', suffix='.part', dir=parent)
     try:
       os.fchmod(fd, 0o600)
     except (AttributeError, OSError):
-      pass
+      pass  # Windows has no fchmod; the file is private to the user anyway.
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
       yaml.dump(data, f, Dumper=dumper, sort_keys=False)
       f.flush()
       try:
         os.fsync(f.fileno())
       except OSError:
-        pass
-    if os.path.islink(path):
-      raise ConfigError(
-          f'refusing symbolic link config file {path}', _EXIT_USAGE)
+        pass  # Some filesystems do not support fsync; os.replace still runs.
+    # Windows refuses to replace a file another process has open; retry
+    # briefly instead of failing the command.
     for attempt in range(6):
       try:
         os.replace(tmp_path, path)
         break
       except PermissionError:
-        if os.name != 'nt' or attempt >= 5:
+        if not _IS_WINDOWS or attempt >= 5:
           raise
         time.sleep(0.01)
-    if os.name == 'posix':
-      try:
-        os.chmod(path, 0o600)
-      except OSError:
-        pass
-  except ConfigError:
-    if os.path.exists(tmp_path):
-      try:
-        os.remove(tmp_path)
-      except OSError:
-        pass
-    raise
+    tmp_path = None
   except OSError as e:
-    if os.path.exists(tmp_path):
+    raise ConfigError(
+        f'could not write {path}: {e.strerror or e}', _EXIT_USAGE) from None
+  finally:
+    if tmp_path and os.path.exists(tmp_path):
       try:
         os.remove(tmp_path)
       except OSError:
         pass
-    raise ConfigError(f'could not write {path}: {e}', _EXIT_USAGE) from None
+
+
+# --- Option names and values ---------------------------------------------------
+
+
+def _validate_key_syntax(raw_option: str) -> str:
+  stripped = str(raw_option).strip().lstrip('-')
+  if not _VALID_KEY_RE.match(stripped):
+    raise ConfigError(f'invalid option name {raw_option!r}', _EXIT_USAGE)
+  return stripped
+
+
+def _canonical_dest(raw_option, catalog=None) -> tuple[str, bool | None]:
+  """Maps an option name or flag to `(dest, polarity)`, or raises.
+
+  Only built-in `PipelineOptions` are accepted; names that hold secrets and
+  `_REFUSED_OPTIONS` are rejected, whichever alias spells them.
+  """
+  stripped = _validate_key_syntax(raw_option)
+  if _SECRET_KEY_RE.search(stripped):
+    raise ConfigError(
+        f'refusing to store secret option {stripped!r} in plain-text config; '
+        'use credentials providers or environment variables instead',
+        _EXIT_USAGE)
+  by_dest, by_flag = catalog or _option_catalog()
+  entry = by_flag.get(stripped)
+  if entry is None:
+    matches = difflib.get_close_matches(
+        stripped.replace('-', '_'), by_flag.keys(), n=1, cutoff=0.75)
+    hint = f' (did you mean {matches[0]!r}?)' if matches else ''
+    raise ConfigError(
+        f'unknown pipeline option {stripped!r}{hint}; beam config only '
+        'stores built-in Beam pipeline options',
+        _EXIT_USAGE)
+  dest, polarity = entry
+  if dest in _REFUSED_OPTIONS:
+    raise ConfigError(
+        f'refusing code-loading or test-only option {stripped!r} in default '
+        'config; pass it explicitly on the command line',
+        _EXIT_USAGE)
+  return dest, polarity
 
 
 def _parse_bool(raw, option_name):
-  lowered = raw.strip().lower()
+  lowered = str(raw).strip().lower()
   if lowered in ('true', '1', 'yes'):
     return True
   if lowered in ('false', '0', 'no'):
@@ -687,152 +1129,104 @@ def _parse_bool(raw, option_name):
       f'option {option_name!r} expects true or false, got {raw!r}', _EXIT_USAGE)
 
 
-def _validate_option_key(raw_option: str) -> str:
-  stripped = raw_option.strip().lstrip('-')
-  if not _VALID_KEY_RE.match(stripped):
-    raise ConfigError(f'invalid option name {raw_option!r}', _EXIT_USAGE)
-  if _SECRET_KEY_RE.search(stripped):
+def _coerce_value(dest, value, meta: _OptionMeta, polarity):
+  """Checks `value` against the option's definition and normalizes it.
+
+  Booleans accept YAML booleans or true/false/yes/no/1/0 strings (so a quoted
+  "false" stays false); a negated flag name (`no_use_public_ips`) inverts the
+  value. List options accept a list or a comma-separated string. Every other
+  option takes exactly one string or number.
+  """
+  if meta.is_bool:
+    if isinstance(value, bool):
+      parsed = value
+    elif isinstance(value, (str, int)) and not isinstance(value, float):
+      parsed = _parse_bool(value, dest)
+    else:
+      raise ConfigError(
+          f'option {dest!r} expects true or false, got {value!r}', _EXIT_USAGE)
+    return (not parsed) if polarity is False else parsed
+
+  def scalar(item):
+    if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+      raise ConfigError(
+          f'option {dest!r} expects a string or number, got '
+          f'{type(item).__name__} {item!r}',
+          _EXIT_USAGE)
+    text = str(item)
+    _validate_option_value(dest, text)
+    return item
+
+  if meta.is_comma_list or meta.is_append_list:
+    if isinstance(value, str):
+      items = [item.strip() for item in value.split(',') if item.strip()]
+    elif isinstance(value, list):
+      items = value
+    else:
+      items = [value]
+    return [str(scalar(item)) for item in items]
+
+  if isinstance(value, list):
     raise ConfigError(
-        f'refusing to store secret option {stripped!r} in plain-text config; '
-        'use credentials providers or environment variables instead',
-        _EXIT_USAGE)
-  if stripped.replace('-', '_').lower() in _DANGEROUS_CONFIG_OPTIONS:
-    raise ConfigError(
-        f'refusing to store code/package-loading option {stripped!r} in '
-        'default config; pass it explicitly on the command line',
-        _EXIT_USAGE)
-  return stripped
+        f'option {dest!r} takes a single value, got a list', _EXIT_USAGE)
+  return scalar(value)
 
 
-_UNSET_VALUE = object()
-
-
-def _validate_option_value(
-    key_or_value: Any,
-    raw_value: Any = _UNSET_VALUE,
-) -> None:
-  if raw_value is _UNSET_VALUE:
-    option_key = None
-    val = key_or_value
-  else:
-    option_key = str(key_or_value)
-    val = raw_value
-  if val is None or isinstance(val, (bool, int, float)):
-    return
-  if isinstance(val, (list, tuple)):
-    for item in val:
-      _validate_option_value(option_key or '', item)
-    return
-  if isinstance(val, dict):
-    for sub_k, sub_v in val.items():
-      if _SECRET_KEY_RE.search(str(sub_k)):
-        raise ConfigError(
-            f'refusing secret key {sub_k!r} in config option '
-            f'{option_key or "<dict>"!r}',
-            _EXIT_USAGE)
-      _validate_option_value(str(sub_k), sub_v)
-    return
-
-  from . import output as out_mod
-  from . import uris
-  text = str(val)
+def _validate_option_value(option_key: str, text: str) -> None:
+  """Refuses control characters and anything that looks like a credential."""
   if any(c in text for c in ('\x00', '\r', '\n')):
     raise ConfigError(
         'control or newline characters are not allowed in config option values',
         _EXIT_USAGE)
-  try:
-    uris.reject_inline_credentials(text)
-    for part in text.split(','):
-      seg = part.strip()
-      uris.reject_inline_credentials(seg)
-      if '=' in seg:
-        lhs, rhs = seg.split('=', 1)
-        if _SECRET_KEY_RE.search(lhs.strip()):
-          raise ConfigError(
-              f'refusing inline secret key {lhs.strip()!r} in config option '
-              f'{option_key or ""!r}',
-              _EXIT_USAGE)
-        uris.reject_inline_credentials(rhs.strip())
-  except uris.UriError as e:
-    raise ConfigError(str(e), _EXIT_USAGE) from None
-
-  if _SECRET_VALUE_TOKEN_RE.search(text) or (out_mod.redact_inline_secrets(text)
-                                             != text):
+  if _INLINE_URI_CREDENTIALS_RE.search(text):
     raise ConfigError(
-        'refusing to store inline credentials or secret token in plain-text '
-        'config; use credentials providers or environment variables instead',
+        f'refusing inline URI credentials in config option {option_key!r}; '
+        'use credentials providers or environment variables instead',
+        _EXIT_USAGE)
+  for part in _KEY_VALUE_SPLIT_RE.split(text):
+    if '=' in part:
+      lhs = part.split('=', 1)[0].strip()
+      if _SECRET_KEY_RE.search(lhs):
+        raise ConfigError(
+            f'refusing inline secret {lhs!r} in config option '
+            f'{option_key!r}',
+            _EXIT_USAGE)
+  if _SECRET_VALUE_TOKEN_RE.search(text):
+    raise ConfigError(
+        f'refusing to store a credential token in config option '
+        f'{option_key!r}; use credentials providers or environment variables '
+        'instead',
         _EXIT_USAGE)
 
 
-def _canonical_dest(raw_option, warn_unknown=True):
-  stripped = _validate_option_key(raw_option)
-  by_dest, by_flag = _option_catalog()
-  if stripped in by_flag:
-    return by_flag[stripped][0]
-  if warn_unknown:
-    normalized = stripped.replace('-', '_')
-    matches = difflib.get_close_matches(
-        normalized, by_dest.keys(), n=1, cutoff=0.75)
-    hint = f' (did you mean {matches[0]!r}?)' if matches else ''
-    print(
-        _sanitize_stderr_text(
-            f'warning: {stripped!r} is not a built-in Beam pipeline option'
-            f'{hint}'),
-        file=sys.stderr)
-  return stripped
-
-
 def _parse_key_value(raw_option, raw_value):
-  stripped = raw_option.strip().lstrip('-')
-  dest = _canonical_dest(raw_option, warn_unknown=True)
-  _validate_option_value(stripped, raw_value)
-  by_dest, by_flag = _option_catalog()
-  meta = by_dest.get(dest)
-  _, flag_bool = by_flag.get(stripped, (dest, None))
-
-  if meta and meta.is_bool:
-    parsed = _parse_bool(raw_value, stripped)
-    # `beam config set no_use_public_ips true` means `use_public_ips: false`.
-    if flag_bool is False:
-      parsed = not parsed
-    return dest, parsed
-
-  if meta and (meta.is_comma_list or meta.is_append_list):
-    items = [item.strip() for item in raw_value.split(',') if item.strip()]
-    return dest, items
-
-  return dest, raw_value
+  """Validates `beam config set OPTION VALUE` and returns `(dest, value)`."""
+  dest, polarity = _canonical_dest(raw_option)
+  meta = _option_catalog()[0][dest]
+  return dest, _coerce_value(dest, raw_value, meta, polarity)
 
 
 def _overridden_dests(cli_args) -> set[str]:
-  _, by_flag = _option_catalog()
+  """Returns the dests that `cli_args` set explicitly (any spelling)."""
+  _, by_flag = _live_option_catalog()
   overridden: set[str] = set()
   for token in cli_args:
     if not token.startswith('--') or token == '--':
       continue
     flag_name = token[2:].split('=', 1)[0]
-    if flag_name in by_flag:
-      overridden.add(by_flag[flag_name][0])
-    else:
-      overridden.add(flag_name)
-      overridden.add(flag_name.replace('-', '_'))
+    entry = by_flag.get(flag_name)
+    overridden.add(entry[0] if entry else flag_name)
   return overridden
 
 
-def _option_to_flags(key, value, meta: _OptionMeta | None) -> list[str]:
-  if isinstance(value, bool) or (meta and meta.is_bool):
-    bval = bool(value)
-    if bval:
-      flag = (meta.true_flag if meta and meta.true_flag else f'--{key}')
-      return [flag]
-    if meta and meta.false_flag:
-      return [meta.false_flag]
-    return []
-
-  flag = meta.primary_flag if meta and meta.primary_flag else f'--{key}'
+def _option_to_flags(value, meta: _OptionMeta) -> list[str]:
+  """Serializes a coerced value into the flags `PipelineOptions` parses."""
+  if meta.is_bool:
+    flag = meta.true_flag if value else meta.false_flag
+    return [flag] if flag else []
+  flag = meta.primary_flag or f'--{meta.dest}'
   if isinstance(value, list):
-    if meta and meta.is_comma_list:
-      return [f'{flag}={",".join(str(v) for v in value)}']
+    if meta.is_comma_list:
+      return [f'{flag}={",".join(value)}']
     return [f'{flag}={v}' for v in value]
-
   return [f'{flag}={value}']
