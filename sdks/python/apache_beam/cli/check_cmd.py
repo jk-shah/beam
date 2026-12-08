@@ -317,7 +317,7 @@ def run_check(
           f'{str(e).splitlines()[0][:300]}')
     finally:
       # The plan is never run, and Beam only deletes the pipeline's temp dir
-      # (with staged Java expansion jars) in Pipeline.run().
+      # (with staged Java expansion jars) in Pipeline.run() (apache/beam#42054).
       import shutil
       shutil.rmtree(p.local_tempdir, ignore_errors=True)
 
@@ -1090,7 +1090,8 @@ def _reads_schema_registry(node: dict[str, Any]) -> bool:
 
 
 # Core Beam Delta Lake transforms. Their Java expansion fails on JDK 24+
-# ("getSubject is not supported" from Hadoop UserGroupInformation).
+# ("getSubject is not supported" from Hadoop UserGroupInformation,
+# apache/beam#42051).
 DELTA_JAVA_TRANSFORMS = frozenset(['ReadFromDelta', 'ReadFromDeltaCDC'])
 
 

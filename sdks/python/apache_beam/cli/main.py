@@ -60,11 +60,12 @@ _JAVA_OPTS_LOCK = threading.Lock()
 _JAVA_OPTS_REFCOUNT = 0
 _EXPANSION_JAVA_TOOL_OPTIONS = '-Xmx2g'
 # Beam's Delta Lake connector reaches Hadoop UserGroupInformation, which calls
-# Subject.getSubject: removed behavior on JDK 24+ (JEP 486).
+# Subject.getSubject: removed behavior on JDK 24+ (JEP 486). Remove this guard
+# once apache/beam#42051 is fixed.
 _DELTA_MAX_JAVA_MAJOR = 23
 _DELTA_JDK_HINT = (
     'Hadoop needs Subject.getSubject, which Java 24+ removed; set JAVA_HOME to '
-    'Java 17 or 21')
+    'Java 17 or 21 (apache/beam#42051)')
 
 # Documented exit codes.
 EXIT_OK = 0
@@ -5897,7 +5898,10 @@ def _dry_run_offline_ok(exc: BaseException, yaml_text: str) -> bool:
 
 
 def _remove_pipeline_tempdir(pipeline) -> None:
-  """Deletes `Pipeline.local_tempdir`, which Beam only removes in run()."""
+  """Deletes `Pipeline.local_tempdir`, which Beam only removes in run().
+
+  Workaround for apache/beam#42054; remove once Beam cleans it up itself.
+  """
   tempdir = getattr(pipeline, 'local_tempdir', None)
   if tempdir:
     shutil.rmtree(tempdir, ignore_errors=True)
