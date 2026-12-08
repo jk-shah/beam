@@ -58,6 +58,13 @@ from . import output
 
 _JAVA_OPTS_LOCK = threading.Lock()
 _JAVA_OPTS_REFCOUNT = 0
+_EXPANSION_JAVA_TOOL_OPTIONS = '-Xmx2g'
+# Beam's Delta Lake connector reaches Hadoop UserGroupInformation, which calls
+# Subject.getSubject: removed behavior on JDK 24+ (JEP 486).
+_DELTA_MAX_JAVA_MAJOR = 23
+_DELTA_JDK_HINT = (
+    'Hadoop needs Subject.getSubject, which Java 24+ removed; set JAVA_HOME to '
+    'Java 17 or 21')
 
 # Documented exit codes.
 EXIT_OK = 0
@@ -5889,6 +5896,33 @@ def _dry_run_offline_ok(exc: BaseException, yaml_text: str) -> bool:
     os.unlink(path)
 
 
+def _local_java_major() -> int | None:
+  """The major version of the local `java`, or None if there is none."""
+  from . import sql as sql_mod
+  try:
+    with contextlib.redirect_stderr(io.StringIO()):
+      return sql_mod.find_java_with_version()[2]
+  except sql_mod.SqlError:
+    return None
+
+
+def _static_check_yaml(yaml_text: str) -> None:
+  """Runs `beam check` (without --plan) on `yaml_text`; raises _CliError."""
+  from . import check_cmd
+  with tempfile.NamedTemporaryFile('w',
+                                   suffix='.yaml',
+                                   delete=False,
+                                   encoding='utf-8') as f:
+    f.write(yaml_text)
+    path = f.name
+  try:
+    check_cmd.run_check(path)
+  except check_cmd.CheckError as e:
+    raise _CliError(f'invalid pipeline: {e}', EXIT_USAGE) from None
+  finally:
+    os.unlink(path)
+
+
 def _run_yaml(
     yaml_or_pipeline_argv: list[str],
     verbose: bool,
@@ -5939,7 +5973,10 @@ def _run_yaml(
   from . import dlq as _dlq_mod
   _dlq_mod.install_keyword_safe_row_hooks()
 
-  # Bound local Java XLang expansion heap to 256MB when user hasn't set JVM opts.
+  # Bound the local Java expansion service's heap when the user hasn't set JVM
+  # options. 256 MB was too small: the heap size also caps direct buffer
+  # memory, and expansion responses (SQL, Iceberg, Delta) need more than that,
+  # failing with "Server sendMessage() failed" / OutOfMemoryError.
   global _JAVA_OPTS_REFCOUNT
   acquired_temp_java_opts = False
   if requires_java_xlang:
@@ -5948,7 +5985,7 @@ def _run_yaml(
         _JAVA_OPTS_REFCOUNT += 1
         acquired_temp_java_opts = True
       elif not os.environ.get('JAVA_TOOL_OPTIONS'):
-        os.environ['JAVA_TOOL_OPTIONS'] = '-Xmx256m'
+        os.environ['JAVA_TOOL_OPTIONS'] = _EXPANSION_JAVA_TOOL_OPTIONS
         _JAVA_OPTS_REFCOUNT = 1
         acquired_temp_java_opts = True
 
@@ -5973,7 +6010,30 @@ def _run_yaml(
         except pkg_mod.PackageError as e:
           raise _CliError(str(e), e.exit_code) from None
         skip_xlang_dry_expand = True
-      elif dry_run_yaml is not None and requires_java_xlang:
+      if dry_run_yaml is not None and not skip_xlang_dry_expand:
+        from . import check_cmd
+        connecting = check_cmd.transforms_connecting_while_building(
+            dry_run_yaml)
+        if connecting:
+          _static_check_yaml(dry_run_yaml)
+          skip_xlang_dry_expand = True
+          warnings_list.append(
+              'dry run passed (offline static validation); ' +
+              check_cmd.connects_while_building_reason(connecting))
+        else:
+          delta_types = check_cmd.transforms_of_types(
+              dry_run_yaml, check_cmd.DELTA_JAVA_TRANSFORMS)
+          java_major = _local_java_major() if delta_types else None
+          if java_major is not None and java_major > _DELTA_MAX_JAVA_MAJOR:
+            _static_check_yaml(dry_run_yaml)
+            skip_xlang_dry_expand = True
+            warnings_list.append(
+                'dry run passed (offline static validation); building '
+                f'{", ".join(delta_types)} was skipped because Beam\'s Delta '
+                f'Lake connector fails on Java {java_major} ({_DELTA_JDK_HINT})'
+            )
+      if (dry_run_yaml is not None and requires_java_xlang and
+          not skip_xlang_dry_expand):
         from . import sql as sql_mod
         try:
           sql_mod._find_java()
@@ -6068,6 +6128,12 @@ def _run_yaml(
                 'or credentials that are not available here')
           else:
             _maybe_print_traceback(verbose)
+            if 'getSubject is not supported' in str(e):
+              raise _CliError(
+                  'could not build the pipeline: a Java connector failed '
+                  'because the local Java is too new for its Hadoop '
+                  f'libraries ({_DELTA_JDK_HINT})',
+                  EXIT_USAGE) from None
             raise _CliError(
                 f'could not build the pipeline: {e}', EXIT_USAGE) from None
 
@@ -6092,8 +6158,13 @@ def _run_yaml(
                   }))
         else:
           print(safe_dry_yaml, end='')
+          for warning in warnings_list:
+            print(f'warning: {warning}', file=sys.stderr)
+          checked = (
+              'checked offline (not built)'
+              if skip_xlang_dry_expand else 'built and checked')
           print(
-              'Dry run: the pipeline was built and checked but not run. To run '
+              f'Dry run: the pipeline was {checked} but not run. To run '
               'it, save the YAML (for example with > pipeline.yaml) and use: '
               'beam run pipeline.yaml',
               file=sys.stderr)
@@ -6549,7 +6620,7 @@ def _run_yaml(
       with _JAVA_OPTS_LOCK:
         _JAVA_OPTS_REFCOUNT = max(0, _JAVA_OPTS_REFCOUNT - 1)
         if _JAVA_OPTS_REFCOUNT == 0 and os.environ.get(
-            'JAVA_TOOL_OPTIONS') == '-Xmx256m':
+            'JAVA_TOOL_OPTIONS') == _EXPANSION_JAVA_TOOL_OPTIONS:
           os.environ.pop('JAVA_TOOL_OPTIONS', None)
     del threading
 

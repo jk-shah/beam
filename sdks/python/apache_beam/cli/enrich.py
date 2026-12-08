@@ -2429,7 +2429,9 @@ class _CliEnrichDoFn(beam.DoFn):
 
   def process(
       self,
-      element: beam.Row,
+      # Not `beam.Row`: schema'd inputs are generated NamedTuples, and Beam
+      # 2.78+ enforces string annotations (apache/beam#40625).
+      element: Any,
       ts=beam.DoFn.TimestampParam,
       win=beam.DoFn.WindowParam,
   ):

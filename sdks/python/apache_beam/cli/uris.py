@@ -1249,6 +1249,17 @@ def parse_endpoint(
       sp_cfg[qk] = _coerce_opt_value(qv)
     sp_cfg.update(opts)
     is_sp_cdc = bool(is_read and (cdc or 'change_stream' in sp_cfg))
+    if is_sp_cdc:
+      # Beam's ReadFromSpannerCDC (YAML since 2.77) requires the change stream,
+      # the watched table and a start time.
+      if not sp_cfg.get('change_stream') or not sp_cfg.get('table'):
+        raise UriError(
+            f'Spanner change stream URI {location!r} requires '
+            '?change_stream=STREAM&table=TABLE')
+      if not sp_cfg.get('start_at'):
+        import datetime
+        sp_cfg['start_at'] = datetime.datetime.now(
+            datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     if not is_sp_cdc and not sp_cfg.get('table') and not (is_read and
                                                           sp_cfg.get('query')):
       raise UriError(

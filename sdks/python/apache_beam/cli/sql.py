@@ -337,6 +337,12 @@ def _find_java():
   `shutil.which('java')` alone is not enough: on macOS `/usr/bin/java` is an OS
   stub that exits non-zero when no JDK is installed.
   """
+  java_bin, java_home, _ = find_java_with_version()
+  return java_bin, java_home
+
+
+def find_java_with_version():
+  """Like `_find_java`, but returns `(java_bin, java_home, major_version)`."""
   java_exe = 'java.exe' if os.name == 'nt' else 'java'
   env_home = os.environ.get('JAVA_HOME', '').strip()
   if env_home:
@@ -395,7 +401,7 @@ def _find_java():
 
   java_home = env_home or os.path.dirname(
       os.path.dirname(os.path.realpath(java_bin)))
-  return java_bin, java_home
+  return java_bin, java_home, major
 
 
 # Same Maven Wrapper, Iceberg, GCS connector, and repository constants as

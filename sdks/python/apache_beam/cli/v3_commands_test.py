@@ -2021,7 +2021,8 @@ class InspectCheckIoDoctorTailJobsTest(unittest.TestCase):
     rc_sp, env_sp, err_sp = _run_json([
         'pipe',
         '--from',
-        'spanner://demo-proj/prod-inst/shop-db?change_stream=orders_cs',
+        'spanner://demo-proj/prod-inst/shop-db'
+        '?change_stream=orders_cs&table=orders',
         '--to',
         'iceberg://lake.orders?warehouse=gs://demo-bkt/wh',
         '--cdc',
@@ -4476,6 +4477,7 @@ class Round12FixesTest(unittest.TestCase):
           json.dumps({
               'metaData': {
                   'id': 'tbl-orders',
+                  'format': {'provider': 'parquet', 'options': {}},
                   'schemaString': schema_json,
                   'partitionColumns': [],
                   'configuration': {'delta.enableChangeDataFeed': 'true'},
@@ -4488,6 +4490,7 @@ class Round12FixesTest(unittest.TestCase):
                   'size': os.path.getsize(f0),
                   'modificationTime': 1700000000000,
                   'dataChange': True,
+                  'partitionValues': {},
               }
           }) + '\n')
 
@@ -4521,6 +4524,7 @@ class Round12FixesTest(unittest.TestCase):
                   'size': os.path.getsize(f1),
                   'modificationTime': 1700000001000,
                   'dataChange': True,
+                  'partitionValues': {},
               }
           }) + '\n')
       f.write(
@@ -4529,6 +4533,7 @@ class Round12FixesTest(unittest.TestCase):
                   'path': 'part-v0.parquet',
                   'deletionTimestamp': 1700000001000,
                   'dataChange': True,
+                  'partitionValues': {},
               }
           }) + '\n')
 
@@ -4578,6 +4583,7 @@ class Round12FixesTest(unittest.TestCase):
                   'path': 'part-v1.parquet',
                   'deletionTimestamp': 1700000002000,
                   'dataChange': True,
+                  'partitionValues': {},
               }
           }) + '\n')
       f.write(
@@ -4587,6 +4593,7 @@ class Round12FixesTest(unittest.TestCase):
                   'size': os.path.getsize(f2),
                   'modificationTime': 1700000002000,
                   'dataChange': True,
+                  'partitionValues': {},
               }
           }) + '\n')
       f.write(

@@ -156,7 +156,9 @@ _CATALOG: list[dict[str, Any]] = [
     },
     {
         'name': 'spanner',
-        'uri_example': 'spanner://PROJECT/INSTANCE/DATABASE?change_stream=orders_cs',
+        'uri_example': (
+            'spanner://PROJECT/INSTANCE/DATABASE'
+            '?change_stream=orders_cs&table=orders'),
         'read_transform': 'ReadFromSpanner',
         'cdc_read_transform': 'ReadFromSpannerCDC',
         'write_transform': 'WriteToSpanner',

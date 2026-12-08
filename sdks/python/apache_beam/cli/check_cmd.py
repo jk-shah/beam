@@ -267,7 +267,16 @@ def run_check(
 
   expanded_transforms: list[str] | None = None
   plan_skipped_reason: str | None = None
-  if expand_plan:
+  connecting = (
+      transforms_connecting_while_building(pipeline_block)
+      if expand_plan else [])
+  if connecting:
+    plan_skipped_reason = 'check passed; ' + connects_while_building_reason(
+        connecting)
+    plan_skipped_detail = (
+        'informational, not an error (the check passed): run the pipeline to '
+        'connect')
+  elif expand_plan:
     if (has_untrusted_providers or has_untrusted_code) and not trust_providers:
       raise CheckError(
           f'{source_label} declares custom "providers:" or inline Python '
@@ -1038,6 +1047,65 @@ def _is_remote_access_error(exc: BaseException) -> bool:
   """True if `exc` (from --plan expansion) comes from missing network/creds."""
   text = f'{type(exc).__name__}: {exc}'.lower()
   return any(marker in text for marker in _REMOTE_ACCESS_MARKERS)
+
+
+# Transforms whose expansion connects to an external system. Beam's
+# `ReadFromDebezium` (YAML since 2.76) samples a row from the live database,
+# and `ReadFromSpannerCDC` (YAML since 2.77) queries the database's
+# information_schema, to infer the schema while the pipeline is built, using
+# the configured credentials. Dry runs, `--emit-yaml` and `check --plan` must
+# not do that.
+_CONNECTS_WHILE_BUILDING = frozenset(['ReadFromDebezium', 'ReadFromSpannerCDC'])
+
+
+def transforms_connecting_while_building(block: Any) -> list[str]:
+  """Returns the sorted transform types in `block` that connect at build time.
+
+  `block` is a parsed pipeline (or any nested part of one), or YAML text.
+  """
+  return transforms_of_types(block, _CONNECTS_WHILE_BUILDING)
+
+
+# Core Beam Delta Lake transforms. Their Java expansion fails on JDK 24+
+# ("getSubject is not supported" from Hadoop UserGroupInformation).
+DELTA_JAVA_TRANSFORMS = frozenset(['ReadFromDelta', 'ReadFromDeltaCDC'])
+
+
+def transforms_of_types(block: Any, types: frozenset[str]) -> list[str]:
+  """Returns the sorted transform types from `types` used anywhere in `block`.
+
+  `block` is a parsed pipeline (or any nested part of one), or YAML text.
+  """
+  if isinstance(block, str):
+    import yaml
+    try:
+      block = yaml.safe_load(block)
+    except yaml.YAMLError:
+      return []
+  found: set[str] = set()
+
+  def walk(node: Any) -> None:
+    if isinstance(node, list):
+      for item in node:
+        walk(item)
+    elif isinstance(node, dict):
+      t_type = node.get('type')
+      if isinstance(t_type, str) and t_type in types:
+        found.add(t_type)
+      for value in node.values():
+        if isinstance(value, (list, dict)):
+          walk(value)
+
+  walk(block)
+  return sorted(found)
+
+
+def connects_while_building_reason(types: list[str]) -> str:
+  return (
+      'building the full pipeline was skipped because '
+      f'{", ".join(types)} connects to the source database while the pipeline '
+      'is built (to read its schema); the YAML was validated offline, and '
+      'no connection was made')
 
 
 _QUIET_LOCK = threading.Lock()

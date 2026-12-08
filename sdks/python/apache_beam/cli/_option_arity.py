@@ -32,6 +32,7 @@ PIPELINE_ZERO_ARG_FLAGS = frozenset([
     '--allow_non_deterministic_key_coders',
     '--allow_unsafe_triggers',
     '--auto_unique_labels',
+    '--aws_disable_ssl',
     '--direct_embed_docker_python',
     '--disable_beartype',
     '--enable_artifact_caching',
@@ -71,24 +72,39 @@ PIPELINE_MULTI_ARG_FLAGS: frozenset[str] = frozenset()
 
 # Exact 1-arg flags across `PipelineOptions.__subclasses__()` (verified by test).
 PIPELINE_ONE_ARG_FLAGS = frozenset([
+    '--application_id',
     '--artifact_endpoint',
     '--artifact_port',
     '--artifacts_dir',
     '--autoscaling_algorithm',
+    '--aws_access_key_id',
+    '--aws_credentials_secret_manager',
+    '--aws_endpoint_url',
+    '--aws_region_name',
+    '--aws_secret_access_key',
+    '--aws_session_token',
+    '--aws_verify',
     '--azure_connection_string',
     '--azure_managed_identity_client_id',
     '--beam_plugin',
     '--beam_plugins',
     '--beam_services',
+    '--big_query_endpoint',
+    '--big_query_quota_project_id',
+    '--bigquery_endpoint',
+    '--bigquery_quota_project_id',
     '--blob_service_endpoint',
+    '--bootstrap_servers',
     '--cloud_build_machine_type',
     '--create_from_snapshot',
+    '--dataflow_container_base_repository',
     '--dataflow_endpoint',
     '--dataflow_job_file',
     '--dataflow_kms_key',
     '--dataflow_service_option',
     '--dataflow_service_options',
     '--default_sdk_harness_log_level',
+    '--desired_num_unbounded_source_splits',
     '--direct_num_workers',
     '--direct_runner_bundle_repeat',
     '--direct_running_mode',
@@ -110,6 +126,7 @@ PIPELINE_ONE_ARG_FLAGS = frozenset([
     '--experiments',
     '--extra_package',
     '--extra_packages',
+    '--file_to_stage',
     '--files_to_stage',
     '--flexrs_goal',
     '--flink_job_server_jar',
@@ -120,6 +137,8 @@ PIPELINE_ONE_ARG_FLAGS = frozenset([
     '--gcp_oauth_scopes',
     '--gcs_custom_audit_entries',
     '--gcs_custom_audit_entry',
+    '--gcs_read_buffer_size_bytes',
+    '--gcs_write_buffer_size_bytes',
     '--hdfs_host',
     '--hdfs_port',
     '--hdfs_user',
@@ -133,6 +152,7 @@ PIPELINE_ONE_ARG_FLAGS = frozenset([
     '--job_server_jvm_properties',
     '--job_server_jvm_property',
     '--job_server_timeout',
+    '--kafka_streams_job_server_jar',
     '--label',
     '--labels',
     '--machine_type',
@@ -231,6 +251,7 @@ YAML_ONE_ARG_FLAGS = frozenset([
 
 _ALL_ZERO_ARG = PIPELINE_ZERO_ARG_FLAGS | YAML_ZERO_ARG_FLAGS
 _ALL_ONE_ARG = PIPELINE_ONE_ARG_FLAGS | YAML_ONE_ARG_FLAGS
+
 
 # Map kebab-case / snake_case spellings to the exact canonical flag expected by
 # `PipelineOptions` / `yaml.main` (e.g. `--temp-location` -> `--temp_location`).

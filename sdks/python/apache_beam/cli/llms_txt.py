@@ -171,7 +171,7 @@ def render_llms_txt() -> str:
 - Iceberg v2: `iceberg://ns.orders?warehouse=gs://bucket/wh` or `iceberg:///local/wh/ns.orders`
 - BigQuery: `bigquery://PROJECT.DATASET.TABLE` (CDC UPSERT/DELETE via `--cdc --primary-key id`)
 - PostgreSQL / MySQL: `postgres://HOST:5432/DB?table=public.users`, `mysql://HOST:3306/DB?table=orders`
-- Cloud Spanner: `spanner://PROJECT/INSTANCE/DB?change_stream=orders_cs`
+- Cloud Spanner: `spanner://PROJECT/INSTANCE/DB?change_stream=orders_cs&table=orders` (optional `start_at`, default: now)
 - Pub/Sub & Kafka: `pubsub://projects/PROJECT/subscriptions/SUB`, `kafka://HOST:9092/TOPIC[?schema_registry=https://...&auto_offset_reset=latest&timestamp_policy=CreateTime]`
 
 ## 5. Safe `--where`, `--select`, PII Masking, & Multi-Input `--sql`
