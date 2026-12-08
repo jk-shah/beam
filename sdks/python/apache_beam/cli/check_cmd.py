@@ -315,6 +315,11 @@ def run_check(
       plan_skipped_detail = (
           'informational, not an error (the check passed): '
           f'{str(e).splitlines()[0][:300]}')
+    finally:
+      # The plan is never run, and Beam only deletes the pipeline's temp dir
+      # (with staged Java expansion jars) in Pipeline.run().
+      import shutil
+      shutil.rmtree(p.local_tempdir, ignore_errors=True)
 
   check_warnings: list[str] = _check_parquet_untyped_python_expressions(
       pipeline_block)
@@ -1049,21 +1054,39 @@ def _is_remote_access_error(exc: BaseException) -> bool:
   return any(marker in text for marker in _REMOTE_ACCESS_MARKERS)
 
 
-# Transforms whose expansion connects to an external system. Beam's
-# `ReadFromDebezium` (YAML since 2.76) samples a row from the live database,
-# and `ReadFromSpannerCDC` (YAML since 2.77) queries the database's
-# information_schema, to infer the schema while the pipeline is built, using
-# the configured credentials. Dry runs, `--emit-yaml` and `check --plan` must
-# not do that.
-_CONNECTS_WHILE_BUILDING = frozenset(['ReadFromDebezium', 'ReadFromSpannerCDC'])
+# Transforms whose expansion connects to an external system to infer the row
+# schema, using the configured credentials: Beam's `ReadFromDebezium` (YAML
+# since 2.76) samples a row, `ReadFromSpannerCDC` (YAML since 2.77) queries the
+# database's information_schema, and the JDBC reads query the table. Dry runs,
+# `--emit-yaml` and `check --plan` must not do that.
+_CONNECTS_WHILE_BUILDING = frozenset([
+    'ReadFromDebezium',
+    'ReadFromSpannerCDC',
+    # JdbcIO infers the row schema by querying the database at expansion.
+    'ReadFromJdbc',
+    'ReadFromMySql',
+    'ReadFromOracle',
+    'ReadFromPostgres',
+    'ReadFromSqlServer',
+])
 
 
 def transforms_connecting_while_building(block: Any) -> list[str]:
   """Returns the sorted transform types in `block` that connect at build time.
 
-  `block` is a parsed pipeline (or any nested part of one), or YAML text.
+  Includes `ReadFromKafka` with a Confluent schema registry, whose expansion
+  fetches the Avro schema from the registry. `block` is a parsed pipeline (or
+  any nested part of one), or YAML text.
   """
-  return transforms_of_types(block, _CONNECTS_WHILE_BUILDING)
+  return transforms_of_types(
+      block, _CONNECTS_WHILE_BUILDING, extra=_reads_schema_registry)
+
+
+def _reads_schema_registry(node: dict[str, Any]) -> bool:
+  cfg = node.get('config')
+  return (
+      node.get('type') == 'ReadFromKafka' and isinstance(cfg, dict) and
+      bool(cfg.get('confluent_schema_registry_url')))
 
 
 # Core Beam Delta Lake transforms. Their Java expansion fails on JDK 24+
@@ -1071,10 +1094,13 @@ def transforms_connecting_while_building(block: Any) -> list[str]:
 DELTA_JAVA_TRANSFORMS = frozenset(['ReadFromDelta', 'ReadFromDeltaCDC'])
 
 
-def transforms_of_types(block: Any, types: frozenset[str]) -> list[str]:
+def transforms_of_types(block: Any,
+                        types: frozenset[str],
+                        extra=None) -> list[str]:
   """Returns the sorted transform types from `types` used anywhere in `block`.
 
-  `block` is a parsed pipeline (or any nested part of one), or YAML text.
+  `extra(node)` may flag further transforms. `block` is a parsed pipeline (or
+  any nested part of one), or YAML text.
   """
   if isinstance(block, str):
     import yaml
@@ -1092,12 +1118,49 @@ def transforms_of_types(block: Any, types: frozenset[str]) -> list[str]:
       t_type = node.get('type')
       if isinstance(t_type, str) and t_type in types:
         found.add(t_type)
+      elif extra is not None and extra(node):
+        found.add(str(t_type))
       for value in node.values():
         if isinstance(value, (list, dict)):
           walk(value)
 
   walk(block)
   return sorted(found)
+
+
+def stream_reads_missing_json_schema(block: Any) -> list[str]:
+  """Returns the names of Kafka/Pub/Sub reads that decode JSON without a schema.
+
+  Beam's `ReadFromKafka` and `ReadFromPubSub` refuse `format: JSON` without a
+  `schema` (or, for Kafka, a Confluent Schema Registry), but only once the
+  pipeline is built. `block` is a parsed pipeline or YAML text.
+  """
+  if isinstance(block, str):
+    import yaml
+    try:
+      block = yaml.safe_load(block)
+    except yaml.YAMLError:
+      return []
+  found: list[str] = []
+
+  def walk(node: Any) -> None:
+    if isinstance(node, list):
+      for item in node:
+        walk(item)
+    elif isinstance(node, dict):
+      cfg = node.get('config')
+      if (node.get('type') in ('ReadFromKafka', 'ReadFromPubSub') and
+          isinstance(cfg, dict) and
+          str(cfg.get('format', '')).upper() == 'JSON' and
+          not cfg.get('schema') and
+          not cfg.get('confluent_schema_registry_url')):
+        found.append(str(node.get('name') or node['type']))
+      for value in node.values():
+        if isinstance(value, (list, dict)):
+          walk(value)
+
+  walk(block)
+  return found
 
 
 def connects_while_building_reason(types: list[str]) -> str:

@@ -2675,6 +2675,7 @@ def _normalize_yaml_file_read_cfg(s_type: str,
 
 def _apply_dlq_redaction_to_spec(
     spec_out: dict[str, Any], redact_fields: tuple[str, ...]) -> dict[str, Any]:
+  dlq.window_streaming_dlq_writes(spec_out)
   if not redact_fields:
     return spec_out
   transforms = spec_out.get('pipeline', {}).get('transforms', [])
@@ -2767,22 +2768,27 @@ def build_sql_yaml_spec(
     read_name = f'Read_{ns.alias}'
     mixed_groups = ns.endpoint.config.get('_mixed_groups')
     if mixed_groups:
+      # Beam's file readers take a single path (or glob) string, not a list,
+      # so each file gets its own read and all of them are flattened.
       sub_inputs = []
       for sub_fmt, sub_files in mixed_groups.items():
-        sub_read_name = f'Read_{ns.alias}_{sub_fmt}'
         sub_yaml_type = f'ReadFrom{uris.FILE_FORMATS.get(sub_fmt, sub_fmt.capitalize())}'
-        sub_cfg = {
-            k: v
-            for k, v in ns.endpoint.config.items() if not k.startswith('_')
-        }
-        sub_cfg['path'] = list(sub_files)
-        sub_cfg = _normalize_yaml_file_read_cfg(sub_yaml_type, sub_cfg)
-        transforms.append({
-            'name': sub_read_name,
-            'type': sub_yaml_type,
-            'config': sub_cfg,
-        })
-        sub_inputs.append(sub_read_name)
+        sub_files = list(sub_files)
+        for f_idx, sub_file in enumerate(sub_files):
+          sub_read_name = f'Read_{ns.alias}_{sub_fmt}' + (
+              f'_{f_idx}' if len(sub_files) > 1 else '')
+          sub_cfg = {
+              k: v
+              for k, v in ns.endpoint.config.items() if not k.startswith('_')
+          }
+          sub_cfg['path'] = str(sub_file)
+          sub_cfg = _normalize_yaml_file_read_cfg(sub_yaml_type, sub_cfg)
+          transforms.append({
+              'name': sub_read_name,
+              'type': sub_yaml_type,
+              'config': sub_cfg,
+          })
+          sub_inputs.append(sub_read_name)
       transforms.append({
           'name': read_name,
           'type': 'Flatten',
@@ -3105,6 +3111,25 @@ def build_sql_yaml_spec(
           rw_parts.append(seg)
       calcite_query = ''.join(rw_parts)
       use_single_pcollection = True
+    elif refs_alias and only_alias.upper() != 'PCOLLECTION':
+      # Beam YAML passes a single input to `Sql` as a bare PCollection, so the
+      # query can only name it `PCOLLECTION`; the alias would not resolve.
+      alias_re = rf'[`"]?{re.escape(only_alias)}[`"]?'
+      rw_parts = []
+      for is_c, seg in _scan_sql_outside_literals(calcite_query):
+        if is_c:
+          s_rw = re.sub(
+              rf'\b(FROM|JOIN)(\s+){alias_re}(?![\w`"])',
+              r'\1\2PCOLLECTION',
+              seg,
+              flags=re.I)
+          s_rw = re.sub(
+              rf'(?<![\w.]){alias_re}\s*\.', 'PCOLLECTION.', s_rw, flags=re.I)
+          rw_parts.append(s_rw)
+        else:
+          rw_parts.append(seg)
+      calcite_query = ''.join(rw_parts)
+      use_single_pcollection = True
     elif refs_source and 'source' not in eff_sql_inputs:
       eff_sql_inputs['source'] = only_read
     if (not use_single_pcollection and
@@ -3116,6 +3141,7 @@ def build_sql_yaml_spec(
         if not eff_sql_inputs:
           eff_sql_inputs[safe_alias] = only_read
 
+  calcite_query = _resolve_group_by_ordinals(calcite_query)
   sql_input_val: Any = (
       next(iter(eff_sql_inputs.values())) if len(eff_sql_inputs) == 1 and
       (use_single_pcollection or 'pcollection' in code_only.lower()) else
@@ -4532,6 +4558,84 @@ _SQLITE_CAST_TYPE_MAP = {
     'float64': 'REAL',
     'bignumeric': 'REAL',
 }
+
+_TOP_LEVEL_CLAUSE_RE = re.compile(
+    r'(?P<kw>SELECT|FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|QUALIFY|'
+    r'WINDOW|UNION|INTERSECT|EXCEPT)\b',
+    re.I)
+_SELECT_AS_ALIAS_RE = re.compile(
+    r'^(?P<expr>.+?)\s+AS\s+(?:[A-Za-z_][A-Za-z0-9_]*|`[^`]+`|"[^"]+")\s*$',
+    re.I | re.S)
+
+
+def _resolve_group_by_ordinals(query: str) -> str:
+  """Rewrites `GROUP BY 1, 2` to the matching SELECT expressions.
+
+  DuckDB and SQLite accept GROUP BY ordinals but Beam SQL (Calcite) rejects
+  them ("Expression ... is not being grouped"). Only a single top-level
+  SELECT is rewritten; anything ambiguous is returned unchanged.
+  """
+  from . import expressions
+  clauses: list[tuple[str, int, int]] = []
+  pos = 0
+  depth = 0
+  for is_code, seg in _scan_sql_outside_literals(query):
+    if is_code:
+      i = 0
+      while i < len(seg):
+        ch = seg[i]
+        if ch == '(':
+          depth += 1
+        elif ch == ')':
+          depth = max(0, depth - 1)
+        elif depth == 0 and (i == 0 or
+                             not (seg[i - 1].isalnum() or seg[i - 1] == '_')):
+          m = _TOP_LEVEL_CLAUSE_RE.match(seg, i)
+          if m:
+            clauses.append((
+                re.sub(r'\s+', ' ', m.group('kw').upper()),
+                pos + i,
+                pos + m.end()))
+            i = m.end()
+            continue
+        i += 1
+    pos += len(seg)
+  kws = [c[0] for c in clauses]
+  if (kws.count('SELECT') != 1 or kws.count('GROUP BY') != 1 or
+      'FROM' not in kws or
+      any(k in kws for k in ('UNION', 'INTERSECT', 'EXCEPT'))):
+    return query
+  select_c = clauses[kws.index('SELECT')]
+  from_c = clauses[kws.index('FROM')]
+  g_idx = kws.index('GROUP BY')
+  group_c = clauses[g_idx]
+  group_end = clauses[g_idx + 1][1] if g_idx + 1 < len(clauses) else len(query)
+  select_body = re.sub(
+      r'^\s*(?:DISTINCT|ALL)\s+', '', query[select_c[2]:from_c[1]], flags=re.I)
+  exprs = []
+  for item in expressions._split_top_level_commas(select_body):
+    item = item.strip()
+    m = _SELECT_AS_ALIAS_RE.match(item)
+    exprs.append(m.group('expr').strip() if m else item)
+  group_items = [
+      g.strip()
+      for g in expressions._split_top_level_commas(query[group_c[2]:group_end])
+  ]
+  if not any(g.isdigit() for g in group_items):
+    return query
+  resolved = []
+  for g in group_items:
+    if not g.isdigit():
+      resolved.append(g)
+      continue
+    idx = int(g) - 1
+    if idx < 0 or idx >= len(exprs) or exprs[idx].endswith('*'):
+      return query
+    resolved.append(exprs[idx])
+  tail = query[group_end:]
+  return (
+      query[:group_c[2]] + ' ' + ', '.join(resolved) + (' ' if tail else '') +
+      tail.lstrip())
 
 
 def _scan_sql_outside_literals(sql_text: str):

@@ -50,6 +50,7 @@ from apache_beam.transforms.userstate import ReadModifyWriteStateSpec
 from apache_beam.transforms.userstate import TimeDomain
 from apache_beam.transforms.userstate import TimerSpec
 from apache_beam.transforms.userstate import on_timer
+from apache_beam.transforms.window import TimestampCombiner
 from apache_beam.transforms.window import TimestampedValue
 from apache_beam.typehints.row_type import RowTypeConstraint
 from apache_beam.utils import timestamp as beam_timestamp
@@ -570,6 +571,14 @@ def cli_deduplicate(
 
       if is_bounded and not cfg.force_stateful:
         use_buckets = bool(cfg.window_sec is not None)
+        # The winner is re-stamped with its event time after the
+        # GroupByKey/Combine below. Without OUTPUT_AT_EARLIEST the grouped
+        # output sits at the end of the window, so the re-stamped rows would be
+        # behind the watermark and dropped as late by a downstream event-time
+        # window on runners that enforce lateness (Prism, Dataflow).
+        pcoll = pcoll | 'DedupeEarliestTimestamps' >> beam.WindowInto(
+            pcoll.windowing.windowfn,
+            timestamp_combiner=TimestampCombiner.OUTPUT_AT_EARLIEST)
         keyed_out = (
             pcoll
             | 'KeyBounded' >> beam.ParDo(

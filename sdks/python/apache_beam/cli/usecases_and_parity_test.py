@@ -61,6 +61,19 @@ def _run_cli(
   return code, out_buf.getvalue(), err_buf.getvalue()
 
 
+def _write_schema_opt_file(directory, name, fields, **extra):
+  """Writes a 0600 options file with a JSON `schema:` for a stream source."""
+  path = os.path.join(directory, name)
+  opts = dict(extra)
+  opts['schema'] = {
+      'type': 'object',
+      'properties': {f: {'type': t} for f, t in fields.items()},
+  }
+  Path(path).write_text(yaml.safe_dump(opts, sort_keys=False), encoding='utf-8')
+  os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+  return path
+
+
 class EightUseCasesAndParityTest(unittest.TestCase):
   def setUp(self):
     self.tmp = tempfile.mkdtemp(prefix='beam_cli_uc_')
@@ -240,6 +253,17 @@ class EightUseCasesAndParityTest(unittest.TestCase):
         'payment_id, sha256(user_id) AS uid_hash, mask_email(email) AS email',
         '--to-opt',
         'partition_fields=day(event_ts)',
+        '--from-opt-file',
+        _write_schema_opt_file(
+            self.tmp,
+            'payments_schema.yaml', {
+                'payment_id': 'string',
+                'user_id': 'string',
+                'email': 'string',
+                'status': 'string',
+                'amount': 'number',
+                'event_ts': 'string',
+            }),
         '--emit-yaml',
     ])
     self.assertEqual(rc_ky, 0, msg=e_ky)
@@ -269,6 +293,14 @@ class EightUseCasesAndParityTest(unittest.TestCase):
         'dlq',
         '--dlq',
         'gs://bkt/dlq/skew.jsonl',
+        '--from-opt-file',
+        _write_schema_opt_file(
+            self.tmp,
+            'clicks_schema.yaml', {
+                'user_id': 'string',
+                'campaign_id': 'string',
+                'click_ts': 'string',
+            }),
         '--emit-yaml',
     ])
     self.assertEqual(rc_ij, 0, msg=err_ij)
@@ -1068,15 +1100,31 @@ class EightUseCasesAndParityTest(unittest.TestCase):
     kafka_c_opt = os.path.join(self.tmp, 'kafka_c.opts')
     kafka_o_opt = os.path.join(self.tmp, 'kafka_o.opts')
     cat_opt = os.path.join(self.tmp, 'cat_j.opts')
-    Path(kafka_c_opt).write_text(
-        'security_protocol=SASL_SSL\nsasl_mechanism=SCRAM-SHA-256\nsasl_username=clicks-svc\n',
-        encoding='utf-8')
-    Path(kafka_o_opt).write_text(
-        'security_protocol=SASL_SSL\nsasl_mechanism=SCRAM-SHA-256\nsasl_username=orders-svc\n',
-        encoding='utf-8')
+    sasl = {
+        'security_protocol': 'SASL_SSL',
+        'sasl_mechanism': 'SCRAM-SHA-256',
+    }
+    kafka_c_opt = _write_schema_opt_file(
+        self.tmp,
+        'kafka_c.opts', {
+            'user_id': 'string',
+            'campaign_id': 'string',
+            'click_ts': 'string',
+        },
+        sasl_username='clicks-svc',
+        **sasl)
+    kafka_o_opt = _write_schema_opt_file(
+        self.tmp,
+        'kafka_o.opts', {
+            'order_id': 'string',
+            'user_id': 'string',
+            'amount': 'number',
+            'order_ts': 'string',
+        },
+        sasl_username='orders-svc',
+        **sasl)
     Path(cat_opt).write_text('s3.region=us-east-1\n', encoding='utf-8')
-    for p in (kafka_c_opt, kafka_o_opt, cat_opt):
-      os.chmod(p, stat.S_IRUSR | stat.S_IWUSR)
+    os.chmod(cat_opt, stat.S_IRUSR | stat.S_IWUSR)
 
     rc, out, err = _run_cli(
         [

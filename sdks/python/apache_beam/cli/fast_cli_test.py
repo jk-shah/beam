@@ -199,19 +199,22 @@ class FastCliIsolationTest(unittest.TestCase):
         self.assertEqual(proc.returncode, expected_rc, proc.stderr)
         self.assertFalse(status['beam_imported'])
 
-    # Measure median wall-clock subprocess latency on `beam --version --json`.
-    baseline_ms = 0.0
-    if os.name == 'nt':
+    # Measure median wall-clock subprocess latency on `beam --version --json`,
+    # relative to a bare `python -c pass` on the same machine: absolute budgets
+    # are flaky across machines (Cloudtop's cold start is slower than a Mac's).
+    baseline_samples = []
+    for _ in range(3):
       tb = time.monotonic()
       subprocess.run([sys.executable, '-c', 'pass'], check=False)
-      baseline_ms = (time.monotonic() - tb) * 1000.0
+      baseline_samples.append((time.monotonic() - tb) * 1000.0)
+    baseline_ms = statistics.median(baseline_samples)
     durations_ms = []
     for _ in range(5):
       t0 = time.monotonic()
       proc, _ = self._probe(['--version', '--json'])
       durations_ms.append((time.monotonic() - t0) * 1000.0)
       self.assertEqual(proc.returncode, 0)
-    budget_ms = max(120.0, baseline_ms * 3.5)
+    budget_ms = max(200.0, baseline_ms * 4.0)
     self.assertLess(
         statistics.median(durations_ms),
         budget_ms,

@@ -3018,6 +3018,7 @@ def build_pipe_spec(
   }
   if is_unbounded:
     spec['options'] = {'streaming': True}
+    dlq.window_streaming_dlq_writes(spec)
   return PipeSpec(
       spec=spec,
       output_prefix=dst_ep.output_prefix,

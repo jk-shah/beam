@@ -5896,6 +5896,13 @@ def _dry_run_offline_ok(exc: BaseException, yaml_text: str) -> bool:
     os.unlink(path)
 
 
+def _remove_pipeline_tempdir(pipeline) -> None:
+  """Deletes `Pipeline.local_tempdir`, which Beam only removes in run()."""
+  tempdir = getattr(pipeline, 'local_tempdir', None)
+  if tempdir:
+    shutil.rmtree(tempdir, ignore_errors=True)
+
+
 def _local_java_major() -> int | None:
   """The major version of the local `java`, or None if there is none."""
   from . import sql as sql_mod
@@ -5972,6 +5979,19 @@ def _run_yaml(
 
   from . import dlq as _dlq_mod
   _dlq_mod.install_keyword_safe_row_hooks()
+
+  generated_yaml = direct_yaml_text if direct_yaml_text is not None else (
+      dry_run_yaml)
+  if generated_yaml is not None:
+    from . import check_cmd
+    schemaless = check_cmd.stream_reads_missing_json_schema(generated_yaml)
+    if schemaless:
+      raise _CliError(
+          f'{", ".join(schemaless)} reads JSON messages without a schema, '
+          'which Beam\'s Kafka and Pub/Sub readers reject: pass --from-opt-file '
+          '(or --join-opt-file) with `schema:` (a JSON schema), use a Kafka '
+          'schema registry, or read raw messages with --from-opt format=STRING',
+          EXIT_USAGE)
 
   # Bound the local Java expansion service's heap when the user hasn't set JVM
   # options. 256 MB was too small: the heap size also caps direct buffer
@@ -6074,11 +6094,20 @@ def _run_yaml(
             }
 
           orig_runner_raw = options.view_as(StandardOptions).runner
+          from . import windowing as _windowing_mod
+          in_order_replay = _windowing_mod.uses_watermark_lag_replay(
+              display_data.get('yaml'))
           if (dry_run_yaml is None and
               _runner_name(orig_runner_raw) == 'direct' and
-              not requires_java_xlang and not _can_use_prism_locally()):
+              not requires_java_xlang and
+              (in_order_replay or not _can_use_prism_locally())):
             options.view_as(StandardOptions).runner = 'FnApiRunner'
             switched_to_fnapi = True
+            if in_order_replay:
+              warnings_list.append(
+                  'watermark_lag replays rows in input order, so this ran on '
+                  'the in-process Python runner (Prism and distributed '
+                  'runners do not keep input order)')
 
           stack.enter_context(
               subprocess_server.JavaJarServer.beam_services(
@@ -6613,6 +6642,10 @@ def _run_yaml(
           print('  ' + path)
     return EXIT_OK
   finally:
+    # Beam only deletes a pipeline's local temp dir (which holds staged copies
+    # of every Java expansion-service jar, hundreds of MB each) inside
+    # Pipeline.run(). Dry runs and failed builds never run, so delete it here.
+    _remove_pipeline_tempdir(pipeline)
     # Break frame reference cycles for PortableRunner `atexit` handlers.
     pipeline = None
     result = None

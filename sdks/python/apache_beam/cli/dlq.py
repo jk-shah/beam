@@ -470,6 +470,34 @@ def build_dlq_normalizer_transform(
   }
 
 
+_FILE_WRITE_TYPES = frozenset([
+    'WriteToAvro',
+    'WriteToCsv',
+    'WriteToJson',
+    'WriteToParquet',
+    'WriteToText',
+])
+
+
+def window_streaming_dlq_writes(spec: dict[str, Any],
+                                size: str = '60s') -> dict[str, Any]:
+  """Gives dead-letter file writes in a streaming pipeline fixed windows.
+
+  Writing files needs a GroupByKey, which Beam refuses on an unbounded
+  PCollection in the global window with the default trigger. The main sink
+  is windowed by the user; dead-letter writes otherwise are not.
+  """
+  options = spec.get('options')
+  if not (isinstance(options, dict) and options.get('streaming')):
+    return spec
+  transforms = (spec.get('pipeline') or {}).get('transforms') or []
+  for t in transforms:
+    if (isinstance(t, dict) and t.get('type') in _FILE_WRITE_TYPES and
+        'Dlq' in str(t.get('name', '')) and 'windowing' not in t):
+      t['windowing'] = {'type': 'fixed', 'size': size}
+  return spec
+
+
 def cli_yaml_provider_spec() -> dict[str, Any]:
   """Provider block enabling built-in pure-Python CLI sources, CDC, & sinks."""
   return {

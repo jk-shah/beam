@@ -1374,6 +1374,10 @@ def parse_endpoint(
         opts.pop('confluent_schema_registry_subject', None))
     if schema_subj:
       opts['confluent_schema_registry_subject'] = str(schema_subj).strip()
+    elif schema_reg and is_read:
+      # Beam's ReadFromKafka needs a subject with the registry URL; default to
+      # Confluent's TopicNameStrategy (`<topic>-value`).
+      opts['confluent_schema_registry_subject'] = f'{topic}-value'
 
     # Consumer group & SASL / SSL client security configuration
     for _k_cfg in ('consumer_config', 'producer_config'):
@@ -1445,6 +1449,10 @@ def parse_endpoint(
       opts['timestamp_policy'] = str(ts_policy).strip()
 
     _validate_kafka_options(opts)
+    if isinstance(opts.get('schema'), dict):
+      # Beam's ReadFromKafka takes the JSON/Avro schema as a string; accept the
+      # same YAML mapping that ReadFromPubSub takes.
+      opts['schema'] = json.dumps(opts['schema'], sort_keys=True)
     default_kafka_fmt = 'AVRO' if schema_reg else 'JSON'
     fmt = (explicit_format or opts.pop('format', default_kafka_fmt)).upper()
     cfg = {
@@ -1567,6 +1575,17 @@ def parse_endpoint(
 
   for qk, qv in qparams.items():
     opts.setdefault(qk, _coerce_opt_value(qv))
+  # Dotted options (`s3.region`, `gcs.project-id`, `fs.gs.project.id`) are
+  # Iceberg catalog or Hadoop properties, not transform arguments.
+  hadoop_props = dict(opts.pop('config_properties', None) or {})
+  for d_key in [k for k in opts if '.' in k]:
+    d_val = opts.pop(d_key)
+    if d_key.startswith(('fs.', 'hadoop.')):
+      hadoop_props.setdefault(d_key, d_val)
+    else:
+      cat_props.setdefault(d_key, d_val)
+  if hadoop_props:
+    opts['config_properties'] = hadoop_props
   if not is_read:
     raw_pf = (
         opts.pop('partition_fields', None) or opts.pop('partition_by', None) or

@@ -3977,9 +3977,15 @@ class Round12FixesTest(unittest.TestCase):
     """Enhancement 2: --window + --timestamp-col on beam pipe & --emit-yaml."""
     out_buf = io.StringIO()
     with contextlib.redirect_stdout(out_buf):
+      opt_file = os.path.join(self.tmp, 'events_schema.yaml')
+      with open(opt_file, 'w', encoding='utf-8') as f:
+        f.write(
+            'format: JSON\nschema:\n  type: object\n  properties:\n'
+            '    event_ts: {type: string}\n    v: {type: number}\n')
       rc = cli.main([
           'pipe',
-          '--from', 'pubsub://projects/p/topics/t',
+          '--from', 'pubsub://projects/my-project/topics/t',
+          '--from-opt-file', opt_file,
           '--to', 'bigquery://p:d.t',
           '--timestamp-col', 'event_ts',
           '--window', 'sliding:5m,1m',

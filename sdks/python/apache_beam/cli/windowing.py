@@ -747,6 +747,42 @@ def _shard_key_bytes(elem: Any, num_shards: int) -> bytes:
   return sid.to_bytes(2, 'big')
 
 
+def uses_watermark_lag_replay(yaml_text: str | None) -> bool:
+  """True if a pipeline simulates a watermark with `watermark_lag`.
+
+  The simulation keeps a running maximum event time, so it treats input order
+  as arrival order. Only the in-process Python runner keeps a bounded file's
+  order; Prism and distributed runners deliver it in any order.
+  """
+  if not yaml_text or 'watermark_lag' not in yaml_text:
+    return False
+  import yaml
+  try:
+    spec = yaml.safe_load(yaml_text)
+  except yaml.YAMLError:
+    return False
+
+  def has_lag(node: Any) -> bool:
+    if isinstance(node, dict):
+      if node.get('watermark_lag') not in (None, ''):
+        return True
+      return any(has_lag(v) for v in node.values())
+    if isinstance(node, list):
+      return any(has_lag(v) for v in node)
+    return False
+
+  def walk(node: Any) -> bool:
+    if isinstance(node, list):
+      return any(walk(item) for item in node)
+    if isinstance(node, dict):
+      if node.get('type') == 'CliWindowInto' and has_lag(node.get('config')):
+        return True
+      return any(walk(v) for v in node.values() if isinstance(v, (list, dict)))
+    return False
+
+  return walk(spec)
+
+
 class _LateDataAuditDoFn(beam.DoFn):
   """Quarantines or counts droppably-late elements (`W > w.end + allowed_lateness`).
 
