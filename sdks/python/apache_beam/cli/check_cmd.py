@@ -243,22 +243,9 @@ def run_check(
     if extra in pipeline_block:
       _walk_and_validate_cli_transforms(pipeline_block[extra])
 
-  from . import dlq
-  _builtin_cli_targets = frozenset(
-      dlq.cli_yaml_provider_spec()['transforms'].values())
   providers_list = spec.get('providers') or []
   has_custom_providers = bool(providers_list)
-  has_untrusted_providers = False
-  for prov in providers_list:
-    if not isinstance(prov, dict) or prov.get('type') != 'python' or prov.get(
-        'config') not in ({}, None):
-      has_untrusted_providers = True
-      break
-    t_map = prov.get('transforms')
-    if not isinstance(t_map, dict) or any(val not in _builtin_cli_targets
-                                          for val in t_map.values()):
-      has_untrusted_providers = True
-      break
+  has_untrusted_providers = _has_untrusted_providers(providers_list)
   has_untrusted_code = _has_executable_python_transforms(pipeline_block)
 
   canonical_json = json.dumps(spec, sort_keys=True, separators=(',', ':'))
@@ -933,6 +920,45 @@ def _config_has_untrusted_udf_hooks(obj: Any) -> bool:
   elif isinstance(obj, list):
     return any(_config_has_untrusted_udf_hooks(item) for item in obj)
   return False
+
+
+def _has_untrusted_providers(providers_list: Any) -> bool:
+  """True unless every provider only maps names to the CLI's own transforms."""
+  from . import dlq
+  builtin_cli_targets = frozenset(
+      dlq.cli_yaml_provider_spec()['transforms'].values())
+  if not isinstance(providers_list, list):
+    return bool(providers_list)
+  for prov in providers_list:
+    if not isinstance(prov, dict) or prov.get('type') != 'python' or prov.get(
+        'config') not in ({}, None):
+      return True
+    t_map = prov.get('transforms')
+    if not isinstance(t_map, dict) or any(val not in builtin_cli_targets
+                                          for val in t_map.values()):
+      return True
+  return False
+
+
+def executes_code_while_building(yaml_text: str) -> bool:
+  """True if building `yaml_text` would run code from the file itself.
+
+  That is custom `providers:` or inline Python transforms (PyTransform,
+  `language: python` callables). `beam check --plan` asks for
+  --trust-providers before building such a pipeline; dry runs skip building.
+  """
+  import yaml
+
+  from . import output as out_mod
+  try:
+    spec = out_mod.safe_yaml_load(yaml_text)
+  except (ValueError, yaml.YAMLError):
+    return False
+  if not isinstance(spec, dict):
+    return False
+  return bool(
+      _has_untrusted_providers(spec.get('providers') or []) or
+      _has_executable_python_transforms(spec.get('pipeline')))
 
 
 def _has_executable_python_transforms(block: Any) -> bool:

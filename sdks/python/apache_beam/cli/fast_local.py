@@ -925,8 +925,9 @@ def _new_stage_path(target: str, tag: str, mode: int = 0o644) -> str:
   fd, tmp_path = tempfile.mkstemp(
       prefix=f'.{base}.{tag}.', suffix='.tmp', dir=parent)
   os.close(fd)
+  from . import output
   try:
-    os.chmod(tmp_path, mode)
+    os.chmod(tmp_path, output.apply_umask(mode))
   except OSError:
     pass
   return tmp_path

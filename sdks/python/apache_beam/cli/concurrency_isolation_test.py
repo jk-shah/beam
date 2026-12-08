@@ -128,11 +128,17 @@ class SiblingPrefixIsolationTest(unittest.TestCase):
         cli_main._is_owned_by_prefix(
             '/dir/orders_v2.parquet', '/dir/orders.parquet'))
 
-    # Directory and wildcard prefixes intentionally match children.
+    # Directory prefixes intentionally match children.
     self.assertTrue(
         cli_main._is_owned_by_prefix('/dir/out/part-0.parquet', '/dir/out/'))
-    self.assertTrue(
+    # Sink paths are literal: glob characters are not wildcards.
+    self.assertFalse(
         cli_main._is_owned_by_prefix('/dir/orders_2026.csv', '/dir/orders*'))
+    self.assertFalse(
+        cli_main._is_owned_by_prefix('/dir/p1.csv', '/dir/p[1].csv'))
+    self.assertTrue(
+        cli_main._is_owned_by_prefix(
+            '/dir/p[1].csv-00000-of-00001', '/dir/p[1].csv'))
 
   def test_concurrent_sibling_jobs_in_shared_directory_zero_clobber(self):
     shared_out = os.path.join(self.tmp, 'shared_out')

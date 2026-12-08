@@ -40,6 +40,7 @@ import os
 import re
 import sys
 import threading
+import types
 from pathlib import Path
 from typing import Any
 from typing import Iterable
@@ -219,11 +220,14 @@ _URI_USERINFO_SECRET_RE = re.compile(
 _AUTH_HEADER_SECRET_RE = re.compile(
     r'\b(Bearer|Basic)\s+(?!<(?:redacted|REDACTED))[A-Za-z0-9._~+/=-]{8,}',
     re.IGNORECASE)
+# Keys may carry a prefix (sslpassword, keyStorePassword, db_password) and may
+# be quoted (JSON, Python dict repr, YAML flow style).
 _KV_SECRET_RE = re.compile(
-    r'((?:\b|(?<=_))(?:password|passwd|pwd|passphrase|secret|token|'
+    r"""((?<![A-Za-z0-9])['"]?[A-Za-z0-9_.-]{0,40}?"""
+    r'(?:password|passwd|pwd|passphrase|secret|token|'
     r'api[-_]?key|x-api-key|access[-_]?key|private[-_]?key|signing[-_]?key|'
     r'encryption[-_]?key|client[-_]?secret|auth|aws_secret_access_key|'
-    r'sasl\.jaas\.config)\b\s*[:=]\s*)'
+    r"""sasl\.jaas\.config)['"]?\s*[:=]\s*)"""
     r"""(?!['"]?<(?:redacted|REDACTED))(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s,'";)\]}]+)""",
     re.IGNORECASE)
 _KNOWN_TOKEN_RE = re.compile(
@@ -332,6 +336,54 @@ def safe_yaml_load(
 MAX_YAML_BYTES = 2 * 1024 * 1024
 _BLOCKED_JINJA_GLOBALS = frozenset(
     ['cycler', 'joiner', 'namespace', 'lipsum', 'dict', 'range'])
+# The only names templates may read from the `datetime` global.
+_JINJA_DATETIME_ATTRS = frozenset([
+    'MAXYEAR',
+    'MINYEAR',
+    'date',
+    'datetime',
+    'time',
+    'timedelta',
+    'timezone',
+    'tzinfo',
+])
+
+
+def _finite_jsonable(obj: Any) -> Any:
+  """Copy of `obj` with NaN/Infinity floats as strings (strict JSON)."""
+  if isinstance(obj, float) and not math.isfinite(obj):
+    return 'NaN' if math.isnan(obj) else (
+        'Infinity' if obj > 0 else '-Infinity')
+  if isinstance(obj, dict):
+    return {str(k): _finite_jsonable(v) for k, v in obj.items()}
+  if isinstance(obj, (list, tuple)):
+    return [_finite_jsonable(v) for v in obj]
+  return obj
+
+
+def _dump_json_line(payload: Any) -> str:
+  """Serializes a --json payload; never fails on NaN or unusual values."""
+  try:
+    return json.dumps(payload, allow_nan=False)
+  except (TypeError, ValueError):
+    return json.dumps(_finite_jsonable(payload), allow_nan=False, default=str)
+
+
+_UMASK_LOCK = threading.Lock()
+
+
+def apply_umask(mode: int) -> int:
+  """`mode` limited by the process umask, like a normally created file.
+
+  Output files are staged with mkstemp (0600) and then widened; they must not
+  become more readable than the user's umask allows.
+  """
+  if os.name != 'posix':
+    return mode
+  with _UMASK_LOCK:
+    current = os.umask(0o077)
+    os.umask(current)
+  return mode & ~current
 
 
 def read_bounded_text(
@@ -451,6 +503,21 @@ def validate_safe_jinja_template(template_text: str) -> None:
     if str(gnode.attr).startswith('_'):
       raise ValueError(
           f'disallowed private Jinja2 attribute .{gnode.attr} in template')
+  # Beam YAML exposes the `datetime` module to templates. Modules carry other
+  # modules as plain attributes (`datetime.sys` on Python 3.11), so only the
+  # documented datetime types may be read from it, and it may not be aliased.
+  datetime_uses = {
+      id(gnode.node)
+      for gnode in parsed.find_all(jnodes.Getattr)
+      if isinstance(gnode.node, jnodes.Name) and
+      gnode.node.name == 'datetime' and str(gnode.attr) in _JINJA_DATETIME_ATTRS
+  }
+  for nnode in parsed.find_all(jnodes.Name):
+    if (nnode.name == 'datetime' and nnode.ctx == 'load' and
+        id(nnode) not in datetime_uses):
+      raise ValueError(
+          'disallowed use of the Jinja2 datetime global; use one of: ' +
+          ', '.join(f'datetime.{a}' for a in sorted(_JINJA_DATETIME_ATTRS)))
   for inode in parsed.find_all(jnodes.Getitem):
     if not isinstance(inode.arg, jnodes.Const) or not isinstance(
         inode.arg.value, (int, str)):
@@ -486,7 +553,9 @@ def safe_expand_jinja(template_text: str, variables_json_or_dict: Any) -> str:
   env = jsandbox.ImmutableSandboxedEnvironment(
       undefined=jinja2.StrictUndefined, autoescape=False)
   env.globals.clear()
-  env.globals['datetime'] = _dt
+  env.globals['datetime'] = types.SimpleNamespace(
+      **{a: getattr(_dt, a)
+         for a in _JINJA_DATETIME_ATTRS})
   try:
     rendered = env.from_string(template_text).render(**variables)
   except (jsandbox.SecurityError, jinja2.TemplateError) as e:
@@ -777,7 +846,7 @@ class JsonOutputSession:
     """Emits one incremental NDJSON event line without closing the session."""
     if not self.enabled or self._emitted or self._json_stream is None:
       return
-    serialized = json.dumps(payload, allow_nan=False)
+    serialized = _dump_json_line(payload)
     if self._owns_fd:
       self._json_stream.write(serialized + '\n')
       self._json_stream.flush()
@@ -789,7 +858,7 @@ class JsonOutputSession:
   def emit(self, payload: dict[str, Any]) -> None:
     if not self.enabled or self._emitted or self._json_stream is None:
       return
-    serialized = json.dumps(payload, allow_nan=False)
+    serialized = _dump_json_line(payload)
     if self._owns_fd:
       self._json_stream.write(serialized + '\n')
       self._json_stream.flush()

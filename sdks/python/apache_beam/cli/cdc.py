@@ -200,12 +200,16 @@ def to_bq_hex_sequence(raw_seq: Any, fallback_int: int = 0) -> tuple[int, str]:
 
   if isinstance(raw_seq, float):
     if math.isnan(raw_seq) or math.isinf(raw_seq):
-      v = max(int(fallback_int), 0)
-    else:
-      v = int(raw_seq * 1000)
-    clamped = _clamp_int64(v)
-    unsigned_hex = max(v, 0) & 0xFFFFFFFFFFFFFFFF
-    return clamped, f'{unsigned_hex:016X}'
+      return to_bq_hex_sequence(None, fallback_int=fallback_int)
+    # Same scale as ints, so 1700000001 and 1700000000.5 in one column order
+    # correctly. The fraction is an extra hex section: BigQuery and the local
+    # (int, hex) key both order `N` < `N/<fraction>` < `N+1`.
+    whole = math.floor(raw_seq)
+    int_seq, hex_seq = to_bq_hex_sequence(int(whole), fallback_int=fallback_int)
+    frac_bits = int((raw_seq - whole) * (1 << 64)) & 0xFFFFFFFFFFFFFFFF
+    if whole < 0 or not frac_bits:
+      return int_seq, hex_seq
+    return int_seq, f'{hex_seq}/{frac_bits:016X}'
 
   s = str(raw_seq).strip()
   if s.isdigit():

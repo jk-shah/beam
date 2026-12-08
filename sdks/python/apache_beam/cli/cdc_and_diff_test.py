@@ -77,8 +77,9 @@ class CdcUnitAndParityTest(unittest.TestCase):
   def test_to_bq_hex_sequence_floats_nan_inf_lsn_bigints_and_iso(self):
     # Regression for missing `import math` in cdc.py on float / NaN / Inf!
     i_fin, h_fin = cdc.to_bq_hex_sequence(1700000000.5)
-    self.assertEqual(i_fin, 1700000000500)
-    self.assertEqual(len(h_fin), 16)
+    # Floats share the int scale; the fraction is a second hex section.
+    self.assertEqual(i_fin, 1700000000)
+    self.assertEqual(h_fin, f'{1700000000:016X}/8000000000000000')
 
     for special_f in (float('nan'), float('inf'), float('-inf')):
       i_sp, h_sp = cdc.to_bq_hex_sequence(special_f, fallback_int=42)

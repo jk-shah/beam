@@ -721,22 +721,25 @@ def _has_leading_zero(v: str) -> bool:
   return len(digits) > 1 and digits.startswith('0') and digits.isdigit()
 
 
+# Plain ASCII numbers only. Python's int()/float() also accept `2024_01`
+# (digit grouping) and non-ASCII digits, which in data are labels, not numbers.
+_INT_CELL_RE = re.compile(r'\s*[+-]?(?:0|[1-9][0-9]*)\s*', re.ASCII)
+_FLOAT_CELL_RE = re.compile(
+    r'\s*[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\s*', re.ASCII)
+
+
 def _is_int_cell(v: str) -> bool:
-  digits = v[1:] if v.startswith(('+', '-')) else v
-  if len(digits) > 1 and digits.startswith('0') and digits.isdigit():
-    return False
-  try:
-    int(v)
-    return True
-  except ValueError:
-    return False
+  return bool(_INT_CELL_RE.fullmatch(v))
 
 
 def _is_float_cell(v: str) -> bool:
   if _is_int_cell(v):
     return True
-  digits = v[1:] if v.startswith(('+', '-')) else v
+  digits = v.strip()
+  digits = digits[1:] if digits.startswith(('+', '-')) else digits
   if len(digits) > 1 and digits.startswith('0') and digits.isdigit():
+    return False
+  if not _FLOAT_CELL_RE.fullmatch(v):
     return False
   try:
     fval = float(v)
@@ -1406,6 +1409,7 @@ def iter_csv_records(
   try:
     row_index = 0
     order = None
+    header_seen = False
     for cells, csv_err, bad_line in iter_csv_rows_recovering(
         wrapper, delimiter=delimiter):
       if csv_err is not None:
@@ -1426,12 +1430,31 @@ def iter_csv_records(
         }
         continue
 
-      if row_index == 0:
+      if not header_seen:
+        row_index += 1
+        if not cells:
+          continue  # Leading blank lines, skipped by schema inference too.
+        header_seen = True
         norm = [c.strip() or f'col_{i}' for i, c in enumerate(cells)]
         order = header_order(norm, header)
         if norm == header or order is not None:
-          row_index += 1
           continue
+        # Every file starts with a header row. A different one means a
+        # different schema: never read it (or the rows under it) as data.
+        shown = ['<REDACTED>' for _ in norm] if rk else [c[:64] for c in norm]
+        yield None, {
+            'step': 'ReadCsvWithDlq',
+            'error_type': 'HeaderMismatch',
+            'error': (
+                f'file {file_path!r} has columns {shown[:20]} but the first '
+                f'file has {header[:20]}; files read together must have the '
+                'same columns (this file was not read)'),
+            'raw_payload': safe_json_dumps({
+                'file': file_path,
+                'header': shown,
+            }),
+        }
+        return
       row_index += 1
       if not cells or (len(cells) == 1 and cells[0] == '' and len(header) > 1):
         continue

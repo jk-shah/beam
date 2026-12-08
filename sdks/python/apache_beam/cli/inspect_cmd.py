@@ -142,14 +142,48 @@ def _match_files(path: str) -> list[tuple[str, int]]:
     return [(p, os.path.getsize(p)) for p in files]
 
   from apache_beam.io.filesystems import FileSystems
-  metas = FileSystems.match([path])[0].metadata_list
-  if not metas and not has_wild:
-    metas = [
-        m for m in FileSystems.match([path + '*'])[0].metadata_list
-        if cost_guard.is_owned_by_prefix(m.path, path)
-    ]
+
+  def _list():
+    found = FileSystems.match([path])[0].metadata_list
+    if not found and not has_wild:
+      found = [
+          m for m in FileSystems.match([path + '*'])[0].metadata_list
+          if cost_guard.is_owned_by_prefix(m.path, path)
+      ]
+    return found
+
+  metas = _call_with_timeout(_list, path)
   return [(m.path, int(m.size_in_bytes or 0))
           for m in sorted(metas, key=lambda x: x.path)]
+
+
+# Cloud storage clients retry network errors for minutes; listing a path
+# should fail fast when the network or credentials are missing.
+_REMOTE_LIST_TIMEOUT_SEC = 60.0
+
+
+def _call_with_timeout(fn, path: str):
+  """Runs `fn()` and returns its result, or raises after a timeout."""
+  import threading
+  result: dict[str, Any] = {}
+
+  def _target():
+    try:
+      result['value'] = fn()
+    except BaseException as e:  # pylint: disable=broad-except
+      result['error'] = e
+
+  worker = threading.Thread(target=_target, daemon=True)
+  worker.start()
+  worker.join(_REMOTE_LIST_TIMEOUT_SEC)
+  if worker.is_alive():
+    raise TimeoutError(
+        f'listing {path} did not finish in {_REMOTE_LIST_TIMEOUT_SEC:.0f}s; '
+        'check the network connection and credentials '
+        '(gcloud auth application-default login)')
+  if 'error' in result:
+    raise result['error']
+  return result['value']
 
 
 def _row_matches_search(row: dict[str, Any], needle_lower: str) -> bool:

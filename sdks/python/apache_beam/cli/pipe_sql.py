@@ -2367,10 +2367,14 @@ def _try_lower_single_source_sql(
 
       def _sub_hav_agg(hm: re.Match[str]) -> str:
         nonlocal need_post_proj, hav_failed
+        # No backslashes inside f-string expressions: Python 3.11 rejects them.
+        hav_arg = hm.group('arg').strip()
+        distinct_arg = re.sub(
+            r'^DISTINCT\s+', '', hav_arg, count=1, flags=re.I).strip()
         sig_probe = (
-            f'count(distinct {re.sub(r"^DISTINCT\\s+", "", hm.group("arg").strip(), count=1, flags=re.I).strip()})'
-            .lower() if re.match(r'^DISTINCT\b', hm.group('arg').strip(), re.I)
-            else f'{hm.group("fn").lower()}({hm.group("arg").strip()})'.lower())
+            f'count(distinct {distinct_arg})'.lower() if re.match(
+                r'^DISTINCT\b', hav_arg, re.I) else
+            f'{hm.group("fn").lower()}({hav_arg})'.lower())
         if sig_probe not in agg_sig_to_alias:
           need_post_proj = True
         rc = _register_agg(

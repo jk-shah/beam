@@ -870,6 +870,52 @@ def main(argv=None) -> int:
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 error=err_obj))
       return EXIT_INTERRUPTED
+    except SystemExit as sys_exc:
+      # Backstop for argparse inside Beam (e.g. a bad PipelineOptions value):
+      # --json callers still get exactly one envelope on stdout.
+      if not json_mode or sys_exc.code in (None, 0):
+        raise
+      exit_c = sys_exc.code if isinstance(sys_exc.code, int) else EXIT_USAGE
+      msg = (
+          str(sys_exc.code) if isinstance(sys_exc.code, str) else
+          'invalid command-line arguments')
+      err_obj, auto_actions = output.classify_error(
+          msg, exit_c, command=active_cmd, verbose=verbose_flag)
+      json_session.emit(
+          output.build_envelope(
+              ok=False,
+              command=active_cmd,
+              exit_code=exit_c,
+              duration_ms=int((time.monotonic() - t0) * 1000),
+              error=err_obj,
+              next_actions=auto_actions))
+      return exit_c
+
+
+def _validate_pipeline_options(argv: list[str]) -> None:
+  """Raises _CliError for a pipeline option Beam's own parser rejects.
+
+  Beam parses options with argparse, which prints usage and exits; this turns
+  that into a normal CLI error (and a --json envelope).
+  """
+  import contextlib
+
+  from apache_beam.options.pipeline_options import PipelineOptions
+  err_buf = io.StringIO()
+  try:
+    with contextlib.redirect_stderr(err_buf):
+      PipelineOptions(list(argv)).get_all_options(retain_unknown_options=True)
+  except SystemExit as sys_exc:
+    if sys_exc.code in (None, 0):
+      return
+    errors = [
+        ln.split('error:', 1)[1].strip()
+        for ln in err_buf.getvalue().splitlines() if 'error:' in ln
+    ]
+    raise _CliError(
+        'invalid pipeline option: ' +
+        (errors[-1] if errors else 'rejected by Beam'),
+        EXIT_USAGE) from None
 
 
 def _add_config_selection_args(parser):
@@ -3908,8 +3954,6 @@ def _materialize_single_local_file(
   """Materializes sharded local output onto exact `prefix` when explicit."""
   if not prefix or not written or '://' in prefix:
     return written
-  if any(ch in prefix for ch in '*?['):
-    return written
   ext = os.path.splitext(prefix)[1].lower()
   if ext not in _EXACT_LOCAL_FILE_EXTENSIONS:
     return written
@@ -3920,7 +3964,7 @@ def _materialize_single_local_file(
 
   if len(written) == 1:
     try:
-      os.chmod(written[0], mode)
+      os.chmod(written[0], output.apply_umask(mode))
     except OSError:
       pass
     os.replace(written[0], prefix)
@@ -3987,7 +4031,7 @@ def _materialize_single_local_file(
             if not data.endswith(b'\n'):
               out_f.write(b'\n')
     try:
-      os.chmod(tmp_path, mode)
+      os.chmod(tmp_path, output.apply_umask(mode))
     except OSError:
       pass
     os.replace(tmp_path, prefix)
@@ -4252,6 +4296,7 @@ def _pipe_impl(
 
   raw_sources = list(args.sources or [])
   raw_joins = list(args.joins or [])
+  _refuse_unsafe_local_dlq(args, raw_sources + raw_joins)
   if getattr(args, 'interval_join', None) and getattr(args, 'asof_join', None):
     raise _CliError(
         '--interval-join and --asof-join are mutually exclusive', EXIT_USAGE)
@@ -4787,11 +4832,15 @@ def _pipe_impl(
               from . import lakehouse as _lh_sql
               FileSystems.set_options(PipelineOptions(resolved_args))
               if args.if_exists == 'fail':
-                existing_m = FileSystems.match([sink_prefix])
-                if existing_m and existing_m[0].metadata_list:
+                existing_m = FileSystems.match(
+                    [_escape_match_pattern(sink_prefix)])
+                existing_paths = [
+                    md.path for md in existing_m[0].metadata_list
+                    if md.path == sink_prefix
+                ] if existing_m else []
+                if existing_paths:
                   raise _format_existing_output_error(
-                      sink_prefix,
-                      [md.path for md in existing_m[0].metadata_list])
+                      sink_prefix, existing_paths)
               if remote_stage_dir is None:
                 remote_stage_dir = tempfile.mkdtemp(prefix='.beam_sql_stage_')
                 try:
@@ -5984,6 +6033,8 @@ def _run_yaml(
   from . import dlq as _dlq_mod
   _dlq_mod.install_keyword_safe_row_hooks()
 
+  _validate_pipeline_options(yaml_or_pipeline_argv)
+
   generated_yaml = direct_yaml_text if direct_yaml_text is not None else (
       dry_run_yaml)
   if generated_yaml is not None:
@@ -6018,6 +6069,7 @@ def _run_yaml(
   warnings_list: list[str] = list(extra_warnings or ())
   orig_runner_raw = None
   switched_to_fnapi = False
+  replace_snapshot: dict[str, tuple[Any, Any]] | None = None
   explicit_runner_hint = _extract_runner_from_args(yaml_or_pipeline_argv)
   is_remote_hint = bool(
       dry_run_yaml is None and explicit_runner_hint and
@@ -6038,7 +6090,17 @@ def _run_yaml(
         from . import check_cmd
         connecting = check_cmd.transforms_connecting_while_building(
             dry_run_yaml)
-        if connecting:
+        if (command_name == 'run' and
+            check_cmd.executes_code_while_building(dry_run_yaml)):
+          # A dry run must not run code from the file: validate statically.
+          _static_check_yaml(dry_run_yaml)
+          skip_xlang_dry_expand = True
+          warnings_list.append(
+              'dry run passed (offline static validation); building was '
+              'skipped because the pipeline declares custom providers or '
+              'inline Python transforms, which run code while building. To '
+              'build it, run: beam check FILE --plan --trust-providers')
+        elif connecting:
           _static_check_yaml(dry_run_yaml)
           skip_xlang_dry_expand = True
           warnings_list.append(
@@ -6293,8 +6355,16 @@ def _run_yaml(
 
         if (replace_commit_target is None and output_prefix is not None and
             if_exists == 'replace'):
-          # Fallback for unstaged remote sinks after graph build & idempotency pass.
-          _remove_existing_output_for_replace(output_prefix)
+          # Unstaged sinks (remote, or explicit sharding) are written in
+          # place. Keep the old files until the job succeeds, then remove the
+          # ones it did not rewrite, so a failed run never loses data.
+          if no_wait:
+            raise _CliError(
+                f'--if-exists replace for {output_prefix!r} needs to wait for '
+                'the job: the old output is removed only after the job '
+                'succeeds. Drop --no-wait, or write to a new path',
+                EXIT_USAGE)
+          replace_snapshot = _snapshot_outputs(output_prefix)
 
         def _on_remote_submitted(res_obj: Any) -> None:
           try:
@@ -6505,6 +6575,9 @@ def _run_yaml(
               error=err_msg,
               metrics=row_metrics)
         raise _CliError(err_msg, EXIT_PIPELINE_FAILED)
+
+    if replace_snapshot:
+      _remove_unchanged_outputs(replace_snapshot)
 
     outputs_dict: dict[str, Any] = {}
     if extra_outputs:
@@ -6829,11 +6902,66 @@ def _output_files_for_replace(prefix: str) -> list[str]:
     ]
     return found
   from apache_beam.io.filesystems import FileSystems
-  found = [m.path for m in FileSystems.match([prefix])[0].metadata_list]
+  pattern = _escape_match_pattern(prefix)
+  found = [m.path for m in FileSystems.match([pattern])[0].metadata_list]
   found += [
-      m.path for m in FileSystems.match([prefix + '-*-of-*'])[0].metadata_list
+      m.path for m in FileSystems.match([pattern + '-*-of-*'])[0].metadata_list
   ]
-  return found
+  return [p for p in found if _is_owned_by_prefix(p, prefix)]
+
+
+def _escape_match_pattern(path: str) -> str:
+  """Turns `*`, `?` and `[` in a literal `path` into single-char wildcards.
+
+  Output paths are literal: `--to 'p[1].csv'` must find `p[1].csv`, not
+  `p1.csv`. FileSystems.match has no escape syntax, so callers must keep only
+  results that start with the literal path.
+  """
+  return re.sub(r'[*?[]', '?', path)
+
+
+def _snapshot_outputs(prefix: str) -> dict[str, tuple[Any, Any]]:
+  """Maps each file `--if-exists replace` may delete to (size, mtime)."""
+  snapshot: dict[str, tuple[Any, Any]] = {}
+  if '://' not in prefix:
+    for path in _output_files_for_replace(prefix):
+      try:
+        st = os.stat(path)
+      except OSError:
+        continue
+      snapshot[path] = (st.st_size, st.st_mtime_ns)
+    return snapshot
+  from apache_beam.io.filesystems import FileSystems
+  pattern = _escape_match_pattern(prefix)
+  for pat in (pattern, pattern + '-*-of-*'):
+    for meta in FileSystems.match([pat])[0].metadata_list:
+      if _is_owned_by_prefix(meta.path, prefix):
+        snapshot[meta.path] = (
+            meta.size_in_bytes, getattr(meta, 'last_updated_in_seconds', None))
+  return snapshot
+
+
+def _remove_unchanged_outputs(snapshot: dict[str, tuple[Any, Any]]) -> None:
+  """Deletes the files in `snapshot` that the finished job did not rewrite."""
+  from apache_beam.io.filesystems import FileSystems
+  stale = []
+  for path, before in snapshot.items():
+    if '://' not in path:
+      try:
+        st = os.stat(path)
+      except OSError:
+        continue
+      if (st.st_size, st.st_mtime_ns) == before:
+        stale.append(path)
+      continue
+    metas = FileSystems.match([_escape_match_pattern(path)])[0].metadata_list
+    for meta in metas:
+      if meta.path == path and (meta.size_in_bytes,
+                                getattr(meta, 'last_updated_in_seconds',
+                                        None)) == before:
+        stale.append(path)
+  if stale:
+    FileSystems.delete(stale)
 
 
 def _remove_existing_output_for_replace(
@@ -6851,6 +6979,64 @@ def _remove_existing_output_for_replace(
     return
   from apache_beam.io.filesystems import FileSystems
   FileSystems.delete(targets)
+
+
+def _local_target_path(uri: str | None) -> str | None:
+  """The local file path `uri` names, or None for remote or templated URIs."""
+  if not uri or '{{' in uri or '{%' in uri:
+    return None
+  m_scheme = re.match(r'^([A-Za-z][A-Za-z0-9+.-]*)://', uri)
+  if m_scheme:
+    if m_scheme.group(1).lower() != 'file':
+      return None
+    uri = uri[len(m_scheme.group(0)):]
+  return uri or None
+
+
+def _refuse_unsafe_local_dlq(args, sources: list[str]) -> None:
+  """Stops a dead-letter file from overwriting an input, the output, or old
+  data: the DLQ follows --if-exists like --to does."""
+  from . import pipe_sql as _ps_mod
+  input_paths: set[str] = set()
+  for src in sources:
+    if '=' in src and not os.path.exists(src):
+      m_alias = _ps_mod._ALIAS_PREFIX_RE.match(src)
+      if m_alias and m_alias.group('uri').strip():
+        src = m_alias.group('uri').strip()
+    path = _local_target_path(src)
+    if path is None:
+      continue
+    matches = glob.glob(path) if glob.has_magic(path) else [path]
+    input_paths.update(os.path.realpath(m) for m in matches)
+  sink_path = _local_target_path(getattr(args, 'sink', None))
+  for flag, target in (('--dlq', getattr(args, 'dlq', None)),
+                       ('--late-data-dlq', getattr(args, 'late_data_dlq',
+                                                   None))):
+    path = _local_target_path(target)
+    if path is None:
+      continue
+    real = os.path.realpath(path)
+    if real in input_paths:
+      raise _CliError(
+          f'{flag} {target} is also an input; dead-letter rows would '
+          f'overwrite it. Choose another {flag} path',
+          EXIT_USAGE)
+    if sink_path is not None and real == os.path.realpath(sink_path):
+      raise _CliError(
+          f'{flag} {target} is the same file as --to; choose another '
+          f'{flag} path',
+          EXIT_USAGE)
+    if getattr(args, 'if_exists',
+               'fail') == 'fail' and not getattr(args, 'dry_run', False):
+      existing = sorted(
+          p for p in glob.glob(glob.escape(path) + '*')
+          if os.path.isfile(p) and _is_owned_by_prefix(p, path))
+      if existing:
+        raise _CliError(
+            f'{flag} file already exists: {existing[0]}; beam pipe never '
+            'overwrites data. Remove it, choose another path, or pass '
+            '--if-exists=replace',
+            EXIT_USAGE)
 
 
 def _refuse_replace_of_input(prefix: str | None, input_files: Iterable[str]):
@@ -6889,8 +7075,8 @@ def _format_existing_output_error(prefix, existing):
 
 def _is_owned_by_prefix(path: str, prefix: str) -> bool:
   """True if `path` is `prefix` itself or a Beam shard of `prefix` (`-NNNNN-of-NNNNN`)."""
-  if not prefix or prefix.endswith(
-      ('/', os.sep)) or any(ch in prefix for ch in '*?['):
+  # Sink paths are literal: `*`, `?` and `[` in them are ordinary characters.
+  if not prefix or prefix.endswith(('/', os.sep)):
     return True
   norm_path = path.replace('\\', '/')
   norm_pref = prefix.replace('\\', '/')
@@ -6925,7 +7111,7 @@ def _matching_files(prefix, verbose, error_exit_code):
       '.' +
       os.sep if '://' not in prefix and not os.path.dirname(prefix) else '')
   try:
-    match = FileSystems.match([dot + prefix + '*'])[0]
+    match = FileSystems.match([_escape_match_pattern(dot + prefix) + '*'])[0]
   except (BeamIOError, ValueError) as e:
     _maybe_print_traceback(verbose)
     cause = (
